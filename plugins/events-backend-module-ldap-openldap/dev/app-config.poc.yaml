@@ -1,0 +1,52 @@
+# Example wiring for the OpenLDAP accesslog events PoC.
+# Point the example backend at this file in addition to your normal config.
+
+catalog:
+  providers:
+    ldapOrg:
+      default:
+        target: ldap://127.0.0.1:1389
+        bind:
+          dn: cn=admin,dc=example,dc=org
+          secret: admin
+        users:
+          dn: ou=people,dc=example,dc=org
+          options:
+            filter: (uid=*)
+            scope: sub
+          map:
+            rdn: uid
+            name: uid
+            displayName: cn
+            email: mail
+            memberOf: memberOf
+        groups:
+          dn: ou=groups,dc=example,dc=org
+          options:
+            filter: (cn=*)
+            scope: sub
+          map:
+            rdn: cn
+            name: cn
+            displayName: cn
+            members: member
+        schedule:
+          frequency: { hours: 1 }
+          timeout: { minutes: 15 }
+
+events:
+  modules:
+    ldapOpenldap:
+      providerId: default
+      target: ldap://127.0.0.1:1389
+      bind:
+        dn: cn=admin,dc=example,dc=org
+        secret: admin
+      accesslogDn: cn=accesslog
+      userBaseDns:
+        - ou=people,dc=example,dc=org
+      groupBaseDns:
+        - ou=groups,dc=example,dc=org
+      schedule:
+        frequency: { seconds: 5 }
+        timeout: { seconds: 30 }

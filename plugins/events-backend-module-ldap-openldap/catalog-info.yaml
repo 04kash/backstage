@@ -1,0 +1,12 @@
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: backstage-plugin-events-backend-module-ldap-openldap
+  title: '@backstage/plugin-events-backend-module-ldap-openldap'
+  description: >-
+    PoC events module that polls OpenLDAP accesslog and publishes LDAP change
+    hints
+spec:
+  lifecycle: experimental
+  type: backstage-backend-plugin-module
+  owner: maintainers

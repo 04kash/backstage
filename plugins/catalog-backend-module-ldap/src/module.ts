@@ -20,6 +20,7 @@ import {
   createExtensionPoint,
 } from '@backstage/backend-plugin-api';
 import { catalogProcessingExtensionPoint } from '@backstage/plugin-catalog-node';
+import { eventsServiceRef } from '@backstage/plugin-events-node';
 import { LdapOrgEntityProvider } from './processors';
 import { GroupTransformer, UserTransformer } from './ldap/types';
 
@@ -95,12 +96,14 @@ export const catalogModuleLdapOrgEntityProvider = createBackendModule({
         config: coreServices.rootConfig,
         logger: coreServices.logger,
         scheduler: coreServices.scheduler,
+        events: eventsServiceRef,
       },
-      async init({ catalog, config, logger, scheduler }) {
+      async init({ catalog, config, logger, scheduler, events }) {
         catalog.addEntityProvider(
           LdapOrgEntityProvider.fromConfig(config, {
             logger,
             scheduler,
+            events,
             userTransformer: userTransformer,
             groupTransformer: groupTransformer,
           }),

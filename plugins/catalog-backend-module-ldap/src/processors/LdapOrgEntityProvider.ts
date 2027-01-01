@@ -24,13 +24,18 @@ import {
   EntityProvider,
   EntityProviderConnection,
 } from '@backstage/plugin-catalog-node';
+import { EventParams, EventsService } from '@backstage/plugin-events-node';
 import { randomUUID } from 'node:crypto';
 import {
   GroupTransformer,
   LdapClient,
   LdapProviderConfig,
+  LDAP_CHANGE_TOPIC,
   LDAP_DN_ANNOTATION,
+  LdapChangeEvent,
+  readLdapDeltaEntities,
   readLdapOrg,
+  sparseEntityForDn,
   UserTransformer,
 } from '../ldap';
 import {
@@ -84,6 +89,12 @@ export type LdapOrgEntityProviderOptions =
        * Optionally, you can pass separate transformers per provider ID.
        */
       groupTransformer?: GroupTransformer | Record<string, GroupTransformer>;
+
+      /**
+       * Passing EventsService enables event-based delta updates from LDAP
+       * change hints (for example OpenLDAP accesslog).
+       */
+      events?: EventsService;
     };
 
 /**
@@ -193,6 +204,7 @@ export class LdapOrgEntityProvider implements EntityProvider {
         id: providerConfig.id,
         provider: providerConfig,
         logger: options.logger,
+        events: options.events,
         userTransformer: getTransformer(
           providerConfig.id,
           options.userTransformer,
@@ -251,6 +263,7 @@ export class LdapOrgEntityProvider implements EntityProvider {
       id: string;
       provider: LdapProviderConfig;
       logger: LoggerService;
+      events?: EventsService;
       userTransformer?: UserTransformer;
       groupTransformer?: GroupTransformer;
     },
@@ -264,7 +277,129 @@ export class LdapOrgEntityProvider implements EntityProvider {
   /** {@inheritdoc @backstage/plugin-catalog-node#EntityProvider.connect} */
   async connect(connection: EntityProviderConnection) {
     this.connection = connection;
+    await this.options.events?.subscribe({
+      id: this.getProviderName(),
+      topics: [LDAP_CHANGE_TOPIC],
+      onEvent: params => this.onEvent(params),
+    });
     await this.scheduleFn?.();
+  }
+
+  /** @internal */
+  async onEvent(params: EventParams): Promise<void> {
+    if (!this.connection) {
+      throw new Error('Not initialized');
+    }
+
+    const event = params.eventPayload as LdapChangeEvent;
+    if (!event || event.providerId !== this.options.id) {
+      return;
+    }
+
+    const logger = this.options.logger.child({
+      class: LdapOrgEntityProvider.prototype.constructor.name,
+      dn: event.dn,
+      operation: event.operation,
+    });
+    logger.info(`Processing LDAP change event for ${event.dn}`);
+
+    const locationKey = `ldap-org-provider:${this.options.id}`;
+
+    if (event.operation === 'delete') {
+      const kind = this.kindFromEvent(event);
+      if (!kind) {
+        logger.warn(
+          `Ignoring delete for ${event.dn}; could not determine entity kind`,
+        );
+        return;
+      }
+      await this.connection.applyMutation({
+        type: 'delta',
+        added: [],
+        removed: [
+          {
+            locationKey,
+            entity: sparseEntityForDn(event.dn, kind),
+          },
+        ],
+      });
+      return;
+    }
+
+    const client = await LdapClient.create(
+      this.options.logger,
+      this.options.provider.target,
+      this.options.provider.bind,
+      this.options.provider.tls,
+    );
+
+    try {
+      const { entities, missing } = await readLdapDeltaEntities(
+        client,
+        event.dn,
+        {
+          users: this.options.provider.users,
+          groups: this.options.provider.groups,
+          vendor: this.options.provider.vendor,
+          userTransformer: this.options.userTransformer,
+          groupTransformer: this.options.groupTransformer,
+          kindHint: event.objectClass,
+        },
+      );
+
+      if (missing || entities.length === 0) {
+        // Entry gone between hint and read — treat as delete when possible.
+        const kind = this.kindFromEvent(event);
+        if (kind) {
+          await this.connection.applyMutation({
+            type: 'delta',
+            added: [],
+            removed: [
+              {
+                locationKey,
+                entity: sparseEntityForDn(event.dn, kind),
+              },
+            ],
+          });
+        }
+        return;
+      }
+
+      await this.connection.applyMutation({
+        type: 'delta',
+        added: entities.map(entity => ({
+          locationKey,
+          entity: withLocations(this.options.id, entity),
+        })),
+        removed: [],
+      });
+    } finally {
+      await client.unbind();
+    }
+  }
+
+  private kindFromEvent(event: LdapChangeEvent): 'User' | 'Group' | undefined {
+    if (event.objectClass === 'group') {
+      return 'Group';
+    }
+    if (event.objectClass === 'user') {
+      return 'User';
+    }
+    return this.guessKindFromDn(event.dn);
+  }
+
+  private guessKindFromDn(dn: string): 'User' | 'Group' | undefined {
+    if (
+      this.options.provider.users.some(cfg => dnBelongsUnderBase(dn, cfg.dn))
+    ) {
+      return 'User';
+    }
+    if (
+      this.options.provider.groups.some(cfg => dnBelongsUnderBase(dn, cfg.dn))
+    ) {
+      return 'Group';
+    }
+    return undefined;
   }
 
   /**
@@ -351,6 +486,15 @@ export class LdapOrgEntityProvider implements EntityProvider {
       });
     };
   }
+}
+
+function dnBelongsUnderBase(dn: string, baseDn: string): boolean {
+  const normalizedDn = dn.toLowerCase();
+  const normalizedBase = baseDn.toLowerCase();
+  return (
+    normalizedDn === normalizedBase ||
+    normalizedDn.endsWith(`,${normalizedBase}`)
+  );
 }
 
 async function createClients(

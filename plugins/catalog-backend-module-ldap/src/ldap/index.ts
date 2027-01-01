@@ -45,6 +45,8 @@ export {
   defaultUserTransformer,
   readLdapOrg,
 } from './read';
+export { readLdapDeltaEntities, rdnValue, sparseEntityForDn } from './delta';
+export { LDAP_CHANGE_TOPIC, type LdapChangeEvent } from './events';
 export type { GroupTransformer, UserTransformer } from './types';
 /**
  * An LDAP Vendor types.

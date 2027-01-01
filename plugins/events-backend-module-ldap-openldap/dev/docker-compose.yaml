@@ -1,0 +1,25 @@
+# PoC OpenLDAP with accesslog overlay for LDAP catalog event testing.
+# Start: docker compose -f plugins/events-backend-module-ldap-openldap/dev/docker-compose.yaml up -d
+services:
+  openldap:
+    image: chrroessner/openldap:2.6-lts
+    ports:
+      # Host 1389 avoids rootless-Docker privileged-port restrictions on 389.
+      - '1389:389'
+    environment:
+      LDAP_DOMAIN: example.org
+      LDAP_BASE_DN: dc=example,dc=org
+      LDAP_ORGANISATION: Example Org
+      LDAP_ADMIN_PASSWORD: admin
+      LDAP_CONFIG_PASSWORD: config
+      LDAP_ENABLE_ACCESSLOG: 'true'
+      LDAP_ACCESSLOG_LOGOPS: writes
+      LDAP_ENABLE_MEMBEROF: 'true'
+    volumes:
+      - ./bootstrap:/docker-entrypoint-initdb.d:ro
+      - openldap-data:/var/lib/openldap/openldap-data
+      - openldap-accesslog:/var/lib/openldap/accesslog
+
+volumes:
+  openldap-data:
+  openldap-accesslog:
