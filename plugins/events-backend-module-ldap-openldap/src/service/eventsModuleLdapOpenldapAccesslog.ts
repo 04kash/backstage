@@ -38,19 +38,21 @@ export const eventsModuleLdapOpenldapAccesslog = createBackendModule({
         scheduler: coreServices.scheduler,
       },
       async init({ config, events, logger, scheduler }) {
-        const publisher = OpenLdapAccesslogEventPublisher.fromConfig({
+        const publishers = OpenLdapAccesslogEventPublisher.fromConfig({
           config,
           events,
           logger,
           scheduler,
         });
-        if (!publisher) {
+        if (publishers.length === 0) {
           logger.info(
             'OpenLDAP accesslog events module is not configured; skipping',
           );
           return;
         }
-        await publisher.start();
+        for (const publisher of publishers) {
+          await publisher.start();
+        }
       },
     });
   },

@@ -304,7 +304,7 @@ describe('LDAP events PoC benchmark', () => {
       },
       subscribe: jest.fn(),
     };
-    const publisher = OpenLdapAccesslogEventPublisher.fromConfig({
+    const [publisher] = OpenLdapAccesslogEventPublisher.fromConfig({
       config: new ConfigReader({
         events: {
           modules: {
@@ -328,7 +328,7 @@ describe('LDAP events PoC benchmark', () => {
       scheduler: mockServices.scheduler.mock(),
     });
     expect(publisher).toBeDefined();
-    await publisher!.pollOnce(); // bootstrap cursor
+    await publisher.pollOnce(); // bootstrap cursor
     // Allow OpenLDAP to advance past the bootstrapped watermark.
     await new Promise(r => setTimeout(r, 1100));
 
@@ -378,7 +378,7 @@ describe('LDAP events PoC benchmark', () => {
       queryCounter.reset();
       let found: LdapChangeEvent | undefined;
       for (let attempt = 0; attempt < 40 && !found; attempt++) {
-        const n = await publisher!.pollOnce();
+        const n = await publisher.pollOnce();
         found = published.find(
           e =>
             e.dn === `uid=alice,${USER_BASE}` &&

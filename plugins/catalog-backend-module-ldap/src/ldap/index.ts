@@ -44,8 +44,18 @@ export {
   defaultGroupTransformer,
   defaultUserTransformer,
   readLdapOrg,
+  readLdapUsers,
+  readLdapGroups,
 } from './read';
-export { readLdapDeltaEntities, rdnValue, sparseEntityForDn } from './delta';
+export {
+  readLdapDeltaEntry,
+  readLdapDeltaEntities,
+  rdnValue,
+  sparseEntityForDn,
+  sparseEntityForIdentity,
+  type DeltaEntryUpdate,
+} from './delta';
+export { LdapOrgMirror, type CachedOrgIdentity } from './orgMirror';
 export { LDAP_CHANGE_TOPIC, type LdapChangeEvent } from './events';
 export type { GroupTransformer, UserTransformer } from './types';
 /**

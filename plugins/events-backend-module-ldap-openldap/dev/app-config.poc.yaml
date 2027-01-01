@@ -37,16 +37,17 @@ catalog:
 events:
   modules:
     ldapOpenldap:
-      providerId: default
-      target: ldap://127.0.0.1:1389
-      bind:
-        dn: cn=admin,dc=example,dc=org
-        secret: admin
-      accesslogDn: cn=accesslog
-      userBaseDns:
-        - ou=people,dc=example,dc=org
-      groupBaseDns:
-        - ou=groups,dc=example,dc=org
-      schedule:
-        frequency: { seconds: 5 }
-        timeout: { seconds: 30 }
+      providers:
+        default:
+          target: ldap://127.0.0.1:1389
+          bind:
+            dn: cn=admin,dc=example,dc=org
+            secret: admin
+          accesslogDn: cn=accesslog
+          userBaseDns:
+            - ou=people,dc=example,dc=org
+          groupBaseDns:
+            - ou=groups,dc=example,dc=org
+          schedule:
+            frequency: { seconds: 5 }
+            timeout: { seconds: 30 }

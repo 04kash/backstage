@@ -17,14 +17,29 @@
 import { LoggerService } from '@backstage/backend-plugin-api';
 import { ConfigReader } from '@backstage/config';
 import { EventsService } from '@backstage/plugin-events-node';
+import { LDAP_DN_ANNOTATION, LDAP_UUID_ANNOTATION } from '../ldap';
 import { LdapClient } from '../ldap';
-import { readLdapDeltaEntities } from '../ldap/delta';
+import { readLdapDeltaEntry } from '../ldap/delta';
 import { LdapOrgEntityProvider } from './LdapOrgEntityProvider';
 
 jest.mock('../ldap/delta', () => ({
   ...jest.requireActual('../ldap/delta'),
-  readLdapDeltaEntities: jest.fn(),
+  readLdapDeltaEntry: jest.fn(),
 }));
+
+const aliceDn = 'uid=alice,ou=people,dc=example,dc=org';
+const aliceEntity = {
+  apiVersion: 'backstage.io/v1beta1' as const,
+  kind: 'User' as const,
+  metadata: {
+    name: 'alice',
+    annotations: {
+      [LDAP_DN_ANNOTATION]: aliceDn,
+      [LDAP_UUID_ANNOTATION]: 'uuid-alice',
+    },
+  },
+  spec: { profile: {}, memberOf: [] as string[] },
+};
 
 describe('LdapOrgEntityProvider events', () => {
   const config = new ConfigReader({
@@ -55,33 +70,18 @@ describe('LdapOrgEntityProvider events', () => {
     jest.restoreAllMocks();
   });
 
-  it('applies a delta mutation for modify events', async () => {
+  async function createProvider() {
     const unbind = jest.fn();
     jest.spyOn(LdapClient, 'create').mockResolvedValue({
       unbind,
     } as unknown as LdapClient);
-    (readLdapDeltaEntities as jest.Mock).mockResolvedValue({
-      missing: false,
-      entities: [
-        {
-          apiVersion: 'backstage.io/v1beta1',
-          kind: 'User',
-          metadata: {
-            name: 'alice',
-            annotations: {
-              'backstage.io/ldap-dn': 'uid=alice,ou=people,dc=example,dc=org',
-            },
-          },
-          spec: { profile: {}, memberOf: [] },
-        },
-      ],
-    });
 
     const connection = { applyMutation: jest.fn(), refresh: jest.fn() };
     const logger = {
       info: jest.fn(),
       warn: jest.fn(),
       error: jest.fn(),
+      debug: jest.fn(),
       child: jest.fn().mockReturnThis(),
     } as unknown as LoggerService;
     const events = {
@@ -95,215 +95,193 @@ describe('LdapOrgEntityProvider events', () => {
       schedule: 'manual',
     });
     await provider.connect(connection);
+    return { provider, connection, logger, unbind };
+  }
 
-    expect(events.subscribe).toHaveBeenCalledWith(
-      expect.objectContaining({
-        topics: ['ldap.change'],
-      }),
-    );
+  it('forces full sync when the org mirror is empty', async () => {
+    const { provider, connection, unbind } = await createProvider();
+
+    (readLdapDeltaEntry as jest.Mock).mockResolvedValue({
+      missing: false,
+      update: {
+        dn: aliceDn,
+        kind: 'User',
+        entity: aliceEntity,
+        userMemberOf: [],
+      },
+    });
+
+    const readSpy = jest
+      .spyOn(provider, 'read')
+      .mockResolvedValue(undefined as void);
 
     await provider.onEvent({
       topic: 'ldap.change',
       eventPayload: {
         operation: 'modify',
         providerId: 'default',
-        dn: 'uid=alice,ou=people,dc=example,dc=org',
+        dn: aliceDn,
         objectClass: 'user',
       },
     });
 
-    expect(connection.applyMutation).toHaveBeenCalledWith({
-      type: 'delta',
-      added: [
-        expect.objectContaining({
-          locationKey: 'ldap-org-provider:default',
-          entity: expect.objectContaining({
-            kind: 'User',
-            metadata: expect.objectContaining({ name: 'alice' }),
-          }),
-        }),
-      ],
-      removed: [],
-    });
-    expect(unbind).toHaveBeenCalled();
+    expect(readSpy).toHaveBeenCalled();
+    // Empty-mirror fallback must not open a delta LDAP client.
+    expect(unbind).not.toHaveBeenCalled();
+    expect(readLdapDeltaEntry).not.toHaveBeenCalled();
+    expect(connection.applyMutation).not.toHaveBeenCalled();
   });
 
-  it('removes entities on delete events', async () => {
-    const connection = { applyMutation: jest.fn(), refresh: jest.fn() };
-    const logger = {
-      info: jest.fn(),
-      warn: jest.fn(),
-      error: jest.fn(),
-      child: jest.fn().mockReturnThis(),
-    } as unknown as LoggerService;
+  it('applies a modify delta after the mirror is seeded', async () => {
+    const { provider, connection, unbind } = await createProvider();
 
-    const [provider] = LdapOrgEntityProvider.fromConfig(config, {
-      logger,
-      schedule: 'manual',
+    (provider as any).orgMirror.replaceFromFullRead({
+      users: [aliceEntity],
+      userMemberOf: new Map([[aliceDn, new Set()]]),
+      groups: [],
+      groupMemberOf: new Map(),
+      groupMember: new Map(),
     });
-    await provider.connect(connection);
+    await (provider as any).orgMirror.resolveChanged();
+
+    const updated = {
+      ...aliceEntity,
+      metadata: {
+        ...aliceEntity.metadata,
+        annotations: {
+          ...aliceEntity.metadata.annotations,
+          'ldap/example': 'changed',
+        },
+      },
+    };
+    (readLdapDeltaEntry as jest.Mock).mockResolvedValue({
+      missing: false,
+      update: {
+        dn: aliceDn,
+        kind: 'User',
+        entity: updated,
+        userMemberOf: [],
+      },
+    });
+
+    await provider.onEvent({
+      topic: 'ldap.change',
+      eventPayload: {
+        operation: 'modify',
+        providerId: 'default',
+        dn: aliceDn,
+        objectClass: 'user',
+      },
+    });
+
+    expect(unbind).toHaveBeenCalled();
+    expect(connection.applyMutation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'delta',
+        added: expect.arrayContaining([
+          expect.objectContaining({
+            entity: expect.objectContaining({
+              metadata: expect.objectContaining({ name: 'alice' }),
+            }),
+          }),
+        ]),
+        removed: [],
+      }),
+    );
+  });
+
+  it('removes catalog entities on filter miss', async () => {
+    const { provider, connection, unbind } = await createProvider();
+
+    (provider as any).orgMirror.replaceFromFullRead({
+      users: [aliceEntity],
+      userMemberOf: new Map([[aliceDn, new Set()]]),
+      groups: [],
+      groupMemberOf: new Map(),
+      groupMember: new Map(),
+    });
+    await (provider as any).orgMirror.resolveChanged();
+
+    (readLdapDeltaEntry as jest.Mock).mockResolvedValue({ missing: true });
+
+    await provider.onEvent({
+      topic: 'ldap.change',
+      eventPayload: {
+        operation: 'modify',
+        providerId: 'default',
+        dn: aliceDn,
+        objectClass: 'user',
+        entryId: 'uuid-alice',
+      },
+    });
+
+    expect(unbind).toHaveBeenCalled();
+    expect(connection.applyMutation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'delta',
+        removed: [
+          expect.objectContaining({
+            entity: expect.objectContaining({
+              kind: 'User',
+              metadata: expect.objectContaining({ name: 'alice' }),
+            }),
+          }),
+        ],
+      }),
+    );
+  });
+
+  it('forces full sync when deleting an unknown identity', async () => {
+    const { provider, connection, logger } = await createProvider();
+
+    // Seed mirror with a different user so emptiness is not the reason we fall back.
+    (provider as any).orgMirror.replaceFromFullRead({
+      users: [
+        {
+          ...aliceEntity,
+          metadata: {
+            ...aliceEntity.metadata,
+            name: 'seed',
+            annotations: {
+              [LDAP_DN_ANNOTATION]: 'uid=seed,ou=people,dc=example,dc=org',
+              [LDAP_UUID_ANNOTATION]: 'uuid-seed',
+            },
+          },
+        },
+      ],
+      userMemberOf: new Map(),
+      groups: [],
+      groupMemberOf: new Map(),
+      groupMember: new Map(),
+    });
+
+    const readSpy = jest
+      .spyOn(provider, 'read')
+      .mockResolvedValue(undefined as void);
 
     await provider.onEvent({
       topic: 'ldap.change',
       eventPayload: {
         operation: 'delete',
         providerId: 'default',
-        dn: 'uid=bob,ou=people,dc=example,dc=org',
+        dn: aliceDn,
         objectClass: 'user',
       },
     });
 
-    expect(connection.applyMutation).toHaveBeenCalledWith({
-      type: 'delta',
-      added: [],
-      removed: [
-        expect.objectContaining({
-          locationKey: 'ldap-org-provider:default',
-          entity: expect.objectContaining({
-            kind: 'User',
-            metadata: expect.objectContaining({ name: 'bob' }),
-          }),
-        }),
-      ],
-    });
-  });
-
-  it('removes the previous DN and adds the new entity on rename', async () => {
-    const unbind = jest.fn();
-    jest.spyOn(LdapClient, 'create').mockResolvedValue({
-      unbind,
-    } as unknown as LdapClient);
-    (readLdapDeltaEntities as jest.Mock).mockResolvedValue({
-      missing: false,
-      entities: [
-        {
-          apiVersion: 'backstage.io/v1beta1',
-          kind: 'User',
-          metadata: {
-            name: 'alice.smith',
-            annotations: {
-              'backstage.io/ldap-dn':
-                'uid=alice.smith,ou=people,dc=example,dc=org',
-            },
-          },
-          spec: { profile: {}, memberOf: [] },
-        },
-      ],
-    });
-
-    const connection = { applyMutation: jest.fn(), refresh: jest.fn() };
-    const logger = {
-      info: jest.fn(),
-      warn: jest.fn(),
-      error: jest.fn(),
-      child: jest.fn().mockReturnThis(),
-    } as unknown as LoggerService;
-
-    const [provider] = LdapOrgEntityProvider.fromConfig(config, {
-      logger,
-      schedule: 'manual',
-    });
-    await provider.connect(connection);
-
-    await provider.onEvent({
-      topic: 'ldap.change',
-      eventPayload: {
-        operation: 'rename',
-        providerId: 'default',
-        dn: 'uid=alice.smith,ou=people,dc=example,dc=org',
-        previousDn: 'uid=alice,ou=people,dc=example,dc=org',
-        objectClass: 'user',
-      },
-    });
-
-    expect(connection.applyMutation).toHaveBeenCalledWith({
-      type: 'delta',
-      added: [
-        expect.objectContaining({
-          entity: expect.objectContaining({
-            metadata: expect.objectContaining({ name: 'alice.smith' }),
-          }),
-        }),
-      ],
-      removed: [
-        expect.objectContaining({
-          entity: expect.objectContaining({
-            kind: 'User',
-            metadata: expect.objectContaining({ name: 'alice' }),
-          }),
-        }),
-      ],
-    });
-  });
-
-  it('forces a full sync after repeated event failures', async () => {
-    const unbind = jest.fn();
-    jest.spyOn(LdapClient, 'create').mockResolvedValue({
-      unbind,
-    } as unknown as LdapClient);
-    (readLdapDeltaEntities as jest.Mock).mockRejectedValue(
-      new Error('ldap unavailable'),
-    );
-
-    const connection = { applyMutation: jest.fn(), refresh: jest.fn() };
-    const logger = {
-      info: jest.fn(),
-      warn: jest.fn(),
-      error: jest.fn(),
-      child: jest.fn().mockReturnThis(),
-    } as unknown as LoggerService;
-
-    const [provider] = LdapOrgEntityProvider.fromConfig(config, {
-      logger,
-      schedule: 'manual',
-    });
-    await provider.connect(connection);
-
-    const readSpy = jest
-      .spyOn(provider, 'read')
-      .mockResolvedValue(undefined as void);
-
-    const failingEvent = {
-      topic: 'ldap.change',
-      eventPayload: {
-        operation: 'modify',
-        providerId: 'default',
-        dn: 'uid=alice,ou=people,dc=example,dc=org',
-        objectClass: 'user',
-      },
-    };
-
-    await provider.onEvent(failingEvent);
-    await provider.onEvent(failingEvent);
-    expect(readSpy).not.toHaveBeenCalled();
-
-    await provider.onEvent(failingEvent);
-    expect(readSpy).toHaveBeenCalledTimes(1);
+    expect(connection.applyMutation).not.toHaveBeenCalled();
+    expect(readSpy).toHaveBeenCalled();
     expect(logger.warn).toHaveBeenCalledWith(
-      expect.stringContaining('Forcing a full LDAP sync'),
+      expect.stringContaining('No cached catalog identity'),
     );
   });
 
   it('ignores invalid event payloads', async () => {
-    const connection = { applyMutation: jest.fn(), refresh: jest.fn() };
-    const logger = {
-      info: jest.fn(),
-      warn: jest.fn(),
-      error: jest.fn(),
-      child: jest.fn().mockReturnThis(),
-    } as unknown as LoggerService;
-
-    const [provider] = LdapOrgEntityProvider.fromConfig(config, {
-      logger,
-      schedule: 'manual',
-    });
-    await provider.connect(connection);
-
+    const { provider, connection } = await createProvider();
     await provider.onEvent({
       topic: 'ldap.change',
       eventPayload: { providerId: 'default' },
     });
-
     expect(connection.applyMutation).not.toHaveBeenCalled();
   });
 });

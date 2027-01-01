@@ -15,30 +15,10 @@
  */
 
 /**
- * Topic published by the OpenLDAP accesslog poller and consumed by the LDAP
- * catalog provider. Treat payloads as change hints, not full entity state.
- *
- * @public
+ * Re-export the canonical LDAP change contract from the catalog LDAP module so
+ * producers and consumers cannot drift.
  */
-export const LDAP_CHANGE_TOPIC = 'ldap.change';
-
-/**
- * Normalized LDAP change hint.
- *
- * @public
- */
-export type LdapChangeEvent = {
-  operation: 'add' | 'modify' | 'delete' | 'rename';
-  /** LDAP provider config id that should handle this event. */
-  providerId: string;
-  /** Target DN of the changed entry. */
-  dn: string;
-  /** Previous DN when operation is rename, if known. */
-  previousDn?: string;
-  /** Optional stable UUID/GUID when present on the audit entry. */
-  entryId?: string;
-  /** Best-effort classification for consumers. */
-  objectClass?: 'user' | 'group' | 'unknown';
-  /** Accesslog reqStart watermark for this change. */
-  reqStart?: string;
-};
+export {
+  LDAP_CHANGE_TOPIC,
+  type LdapChangeEvent,
+} from '@backstage/plugin-catalog-backend-module-ldap';

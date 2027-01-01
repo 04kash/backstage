@@ -40,8 +40,7 @@ export type OpenLdapAccesslogEventPublisherConfig = {
 /**
  * Polls OpenLDAP cn=accesslog and publishes ldap.change hints.
  *
- * Cursor is in-memory for the PoC. Production must persist it so any replica
- * can resume without replaying or skipping changes.
+ * PoC: cursor is in-memory. Restart-safe / HA delivery is deferred.
  *
  * @public
  */
@@ -53,10 +52,10 @@ export class OpenLdapAccesslogEventPublisher {
     events: EventsService;
     logger: LoggerService;
     scheduler: SchedulerService;
-  }): OpenLdapAccesslogEventPublisher | undefined {
+  }): OpenLdapAccesslogEventPublisher[] {
     const root = env.config.getOptionalConfig('events.modules.ldapOpenldap');
     if (!root) {
-      return undefined;
+      return [];
     }
 
     const scheduleConfig = root.getOptionalConfig('schedule');
@@ -67,23 +66,55 @@ export class OpenLdapAccesslogEventPublisher {
           timeout: { seconds: 30 },
         };
 
-    return new OpenLdapAccesslogEventPublisher(
-      env.logger,
-      env.events,
-      env.scheduler,
-      {
-        providerId: root.getString('providerId'),
-        target: root.getString('target'),
-        bind: {
-          dn: root.getString('bind.dn'),
-          secret: root.getString('bind.secret'),
+    // Prefer providers map; fall back to legacy single-provider shape.
+    const providersRoot = root.getOptionalConfig('providers');
+    if (providersRoot) {
+      return providersRoot.keys().map(providerId => {
+        const cfg = providersRoot.getConfig(providerId);
+        const providerSchedule = cfg.getOptionalConfig('schedule');
+        return new OpenLdapAccesslogEventPublisher(
+          env.logger,
+          env.events,
+          env.scheduler,
+          {
+            providerId,
+            target: cfg.getString('target'),
+            bind: {
+              dn: cfg.getString('bind.dn'),
+              secret: cfg.getString('bind.secret'),
+            },
+            accesslogDn: cfg.getOptionalString('accesslogDn') ?? 'cn=accesslog',
+            userBaseDns: cfg.getOptionalStringArray('userBaseDns') ?? [],
+            groupBaseDns: cfg.getOptionalStringArray('groupBaseDns') ?? [],
+            schedule: providerSchedule
+              ? readSchedulerServiceTaskScheduleDefinitionFromConfig(
+                  providerSchedule,
+                )
+              : schedule,
+          },
+        );
+      });
+    }
+
+    return [
+      new OpenLdapAccesslogEventPublisher(
+        env.logger,
+        env.events,
+        env.scheduler,
+        {
+          providerId: root.getString('providerId'),
+          target: root.getString('target'),
+          bind: {
+            dn: root.getString('bind.dn'),
+            secret: root.getString('bind.secret'),
+          },
+          accesslogDn: root.getOptionalString('accesslogDn') ?? 'cn=accesslog',
+          userBaseDns: root.getOptionalStringArray('userBaseDns') ?? [],
+          groupBaseDns: root.getOptionalStringArray('groupBaseDns') ?? [],
+          schedule,
         },
-        accesslogDn: root.getOptionalString('accesslogDn') ?? 'cn=accesslog',
-        userBaseDns: root.getOptionalStringArray('userBaseDns') ?? [],
-        groupBaseDns: root.getOptionalStringArray('groupBaseDns') ?? [],
-        schedule,
-      },
-    );
+      ),
+    ];
   }
 
   private constructor(
@@ -121,8 +152,6 @@ export class OpenLdapAccesslogEventPublisher {
     try {
       await client.bind(this.config.bind.dn, this.config.bind.secret);
 
-      // First poll: jump to "now" so we never page the entire historical
-      // accesslog (which can exceed LDAP size limits on busy directories).
       if (!this.cursor) {
         this.cursor = this.generalizedTimeNow();
         this.logger.info(
@@ -131,8 +160,6 @@ export class OpenLdapAccesslogEventPublisher {
         return 0;
       }
 
-      // Prefer reqType over objectClass=auditWrite: some OpenLDAP builds expose
-      // only the concrete classes (auditAdd/auditModify/...) on accesslog rows.
       const filter = `(&(reqType=*)(reqResult=0)(reqStart>=${this.escapeFilterValue(
         this.cursor,
       )}))`;
@@ -140,7 +167,6 @@ export class OpenLdapAccesslogEventPublisher {
       const { searchEntries } = await client.search(this.config.accesslogDn, {
         scope: 'sub',
         filter,
-        // OpenLDAP defaults to sizelimit 500; request unlimited and page.
         sizeLimit: 0,
         attributes: [
           'objectClass',
@@ -154,12 +180,9 @@ export class OpenLdapAccesslogEventPublisher {
           'reqNewSuperior',
           'reqDeleteOldRDN',
         ],
-        paged: {
-          pageSize: 200,
-        },
+        paged: { pageSize: 200 },
       });
 
-      // Stable order by reqStart then DN of the audit entry itself.
       const ordered = [...searchEntries].sort((a, b) => {
         const aStart = String(a.reqStart ?? '');
         const bStart = String(b.reqStart ?? '');
@@ -172,7 +195,6 @@ export class OpenLdapAccesslogEventPublisher {
       let published = 0;
       for (const entry of ordered) {
         const reqStart = String(entry.reqStart ?? '');
-        // Inclusive filter can re-fetch the cursor row; skip exact match.
         if (this.cursor && reqStart === this.cursor) {
           continue;
         }
@@ -182,18 +204,13 @@ export class OpenLdapAccesslogEventPublisher {
           userBaseDns: this.config.userBaseDns,
           groupBaseDns: this.config.groupBaseDns,
         });
-        if (!event) {
-          if (reqStart) {
-            this.cursor = reqStart;
-          }
-          continue;
+        if (event) {
+          await this.events.publish({
+            topic: LDAP_CHANGE_TOPIC,
+            eventPayload: event,
+          });
+          published += 1;
         }
-
-        await this.events.publish({
-          topic: LDAP_CHANGE_TOPIC,
-          eventPayload: event,
-        });
-        published += 1;
         if (reqStart) {
           this.cursor = reqStart;
         }
@@ -232,10 +249,6 @@ export class OpenLdapAccesslogEventPublisher {
   private generalizedTimeNow(offsetMs = 0): string {
     const d = new Date(Date.now() + offsetMs);
     const pad = (n: number, w = 2) => String(n).padStart(w, '0');
-    // OpenLDAP accesslog reqStart fractional seconds behave like per-second
-    // sequence counters (e.g. .000062Z), not wall-clock milliseconds. A
-    // millisecond suffix from Date can sort after same-second audit rows and
-    // cause the inclusive cursor filter to miss them — pin to .000000Z.
     return (
       `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}` +
       `${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(

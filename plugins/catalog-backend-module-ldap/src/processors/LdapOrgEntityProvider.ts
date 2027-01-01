@@ -33,11 +33,13 @@ import {
   LDAP_CHANGE_TOPIC,
   LDAP_DN_ANNOTATION,
   LdapChangeEvent,
-  readLdapDeltaEntities,
-  readLdapOrg,
-  sparseEntityForDn,
+  readLdapDeltaEntry,
+  readLdapGroups,
+  readLdapUsers,
+  sparseEntityForIdentity,
   UserTransformer,
 } from '../ldap';
+import { LdapOrgMirror } from '../ldap/orgMirror';
 import {
   LoggerService,
   SchedulerService,
@@ -167,6 +169,8 @@ export class LdapOrgEntityProvider implements EntityProvider {
   private scheduleFn?: () => Promise<void>;
   private consecutiveEventFailures = 0;
   private static readonly EVENT_FAILURE_FULL_SYNC_THRESHOLD = 3;
+  private eventChain: Promise<void> = Promise.resolve();
+  private readonly orgMirror = new LdapOrgMirror();
 
   static fromConfig(
     configRoot: Config,
@@ -298,6 +302,13 @@ export class LdapOrgEntityProvider implements EntityProvider {
       return;
     }
 
+    // Serialize per provider so older reqStart cannot race newer state.
+    const run = this.eventChain.then(() => this.handleOrderedEvent(event));
+    this.eventChain = run.catch(() => undefined);
+    await run;
+  }
+
+  private async handleOrderedEvent(event: LdapChangeEvent): Promise<void> {
     const logger = this.options.logger.child({
       class: LdapOrgEntityProvider.prototype.constructor.name,
       dn: event.dn,
@@ -356,119 +367,111 @@ export class LdapOrgEntityProvider implements EntityProvider {
     }
 
     logger.info(`Processing LDAP change event for ${event.dn}`);
-
     const locationKey = `ldap-org-provider:${this.options.id}`;
+    const removed: Array<{ locationKey: string; entity: Entity }> = [];
+    const forceIncludeDns = [event.dn];
 
-    if (event.operation === 'delete') {
-      const kind = this.kindFromEvent(event);
-      if (!kind) {
-        logger.warn(
-          `Ignoring delete for ${event.dn}; could not determine entity kind`,
-        );
-        return;
-      }
-      await this.connection.applyMutation({
-        type: 'delta',
-        added: [],
-        removed: [
-          {
-            locationKey,
-            entity: sparseEntityForDn(event.dn, kind),
-          },
-        ],
-      });
+    // Deltas need a seeded mirror so resolveOrgRelations matches full sync.
+    if (this.orgMirror.isEmpty()) {
+      logger.warn(
+        'Org mirror is empty; running a full LDAP sync before applying events',
+      );
+      await this.read({ logger });
       return;
     }
 
-    const client = await LdapClient.create(
-      this.options.logger,
-      this.options.provider.target,
-      this.options.provider.bind,
-      this.options.provider.tls,
-    );
-
-    try {
-      const { entities, missing } = await readLdapDeltaEntities(
-        client,
-        event.dn,
-        {
+    if (event.operation === 'delete') {
+      const removal = this.orgMirror.removalEntity(event.dn, event.entryId);
+      if (!removal) {
+        logger.warn(
+          `No cached catalog identity for LDAP DN ${event.dn}; forcing full sync`,
+        );
+        await this.read({ logger });
+        return;
+      }
+      removed.push({ locationKey, entity: removal });
+      this.orgMirror.removeDn(event.dn);
+    } else {
+      const client = await LdapClient.create(
+        this.options.logger,
+        this.options.provider.target,
+        this.options.provider.bind,
+        this.options.provider.tls,
+      );
+      try {
+        const deltaOptions = {
           users: this.options.provider.users,
           groups: this.options.provider.groups,
           vendor: this.options.provider.vendor,
           userTransformer: this.options.userTransformer,
           groupTransformer: this.options.groupTransformer,
           kindHint: event.objectClass,
-        },
-      );
+        };
 
-      const removed: Array<{ locationKey: string; entity: Entity }> = [];
-      if (event.operation === 'rename' && event.previousDn) {
-        const previousKind =
-          this.kindFromEvent({ ...event, dn: event.previousDn }) ??
-          this.kindFromEvent(event);
-        if (previousKind) {
-          removed.push({
-            locationKey,
-            entity: sparseEntityForDn(event.previousDn, previousKind),
-          });
+        if (event.operation === 'rename' && event.previousDn) {
+          const previousRemoval = this.orgMirror.removalEntity(
+            event.previousDn,
+            event.entryId,
+          );
+          if (!previousRemoval) {
+            logger.warn(
+              `No cached catalog identity for previous DN ${event.previousDn}; forcing full sync`,
+            );
+            await this.read({ logger });
+            return;
+          }
+          removed.push({ locationKey, entity: previousRemoval });
+          this.orgMirror.removeDn(event.previousDn);
+          forceIncludeDns.push(event.previousDn);
         }
+
+        const result = await readLdapDeltaEntry(client, event.dn, deltaOptions);
+        if (result.missing) {
+          // Filter drift or gone between hint and read.
+          const removal = this.orgMirror.removalEntity(event.dn, event.entryId);
+          if (!removal) {
+            logger.warn(
+              `No cached catalog identity for missing/filter-miss DN ${event.dn}; forcing full sync`,
+            );
+            await this.read({ logger });
+            return;
+          }
+          removed.push({ locationKey, entity: removal });
+          this.orgMirror.removeDn(event.dn);
+        } else {
+          const previous = this.orgMirror.upsertEntry(result.update);
+          if (
+            previous &&
+            previous.name !== result.update.entity.metadata.name
+          ) {
+            removed.push({
+              locationKey,
+              entity: sparseEntityForIdentity(
+                previous.kind,
+                previous.name,
+                result.update.dn,
+              ),
+            });
+          }
+          forceIncludeDns.push(result.update.dn);
+        }
+      } finally {
+        await client.unbind();
       }
+    }
 
-      if (missing || entities.length === 0) {
-        // Entry gone between hint and read, or no longer matches the
-        // configured filter — remove the target (and previous DN on rename).
-        const kind = this.kindFromEvent(event);
-        if (kind) {
-          removed.push({
-            locationKey,
-            entity: sparseEntityForDn(event.dn, kind),
-          });
-        }
-        if (removed.length > 0) {
-          await this.connection.applyMutation({
-            type: 'delta',
-            added: [],
-            removed,
-          });
-        }
-        return;
-      }
+    const { changed } = await this.orgMirror.resolveChanged({
+      forceIncludeDns,
+    });
 
-      await this.connection.applyMutation({
-        type: 'delta',
-        added: entities.map(entity => ({
-          locationKey,
-          entity: withLocations(this.options.id, entity),
-        })),
-        removed,
-      });
-    } finally {
-      await client.unbind();
-    }
-  }
-
-  private kindFromEvent(event: LdapChangeEvent): 'User' | 'Group' | undefined {
-    if (event.objectClass === 'group') {
-      return 'Group';
-    }
-    if (event.objectClass === 'user') {
-      return 'User';
-    }
-    return this.guessKindFromDn(event.dn);
-  }
-
-  private guessKindFromDn(dn: string): 'User' | 'Group' | undefined {
-    if (
-      this.options.provider.users.some(cfg => dnBelongsUnderBase(dn, cfg.dn))
-    ) {
-      return 'User';
-    }
-    if (
-      this.options.provider.groups.some(cfg => dnBelongsUnderBase(dn, cfg.dn))
-    ) {
-      return 'Group';
-    }
-    return undefined;
+    await this.connection.applyMutation({
+      type: 'delta',
+      added: changed.map(entity => ({
+        locationKey,
+        entity: withLocations(this.options.id, entity),
+      })),
+      removed,
+    });
   }
 
   /**
@@ -486,11 +489,6 @@ export class LdapOrgEntityProvider implements EntityProvider {
     const logger = options?.logger ?? this.options.logger;
     const { markReadComplete } = trackProgress(logger);
 
-    // Create clients lazily for each refresh. ldapts can multiplex searches on
-    // one connection by message ID, but OpenLDAP stores paged-results state on
-    // the connection, so two concurrent paged searches
-    // on the same bind can clobber each other. Separate clients keep those
-    // searches isolated while still running in parallel.
     const [userClient, groupClient] = await createClients(
       this.options.logger,
       this.options.provider,
@@ -499,18 +497,54 @@ export class LdapOrgEntityProvider implements EntityProvider {
     );
 
     try {
-      const { users, groups } = await readLdapOrg(
-        userClient,
-        this.options.provider.users,
-        this.options.provider.groups,
-        this.options.provider.vendor,
-        {
+      let usersResult: Awaited<ReturnType<typeof readLdapUsers>>;
+      let groupsResult: Awaited<ReturnType<typeof readLdapGroups>>;
+      if (userClient === groupClient) {
+        usersResult = await readLdapUsers(
+          userClient,
+          this.options.provider.users,
+          this.options.provider.vendor,
+          { transformer: this.options.userTransformer },
+        );
+        groupsResult = await readLdapGroups(
           groupClient,
-          groupTransformer: this.options.groupTransformer,
-          userTransformer: this.options.userTransformer,
-          logger,
-        },
-      );
+          this.options.provider.groups,
+          this.options.provider.vendor,
+          { transformer: this.options.groupTransformer },
+        );
+      } else {
+        const [usersRead, groupsRead] = await Promise.allSettled([
+          readLdapUsers(
+            userClient,
+            this.options.provider.users,
+            this.options.provider.vendor,
+            { transformer: this.options.userTransformer },
+          ),
+          readLdapGroups(
+            groupClient,
+            this.options.provider.groups,
+            this.options.provider.vendor,
+            { transformer: this.options.groupTransformer },
+          ),
+        ]);
+        if (usersRead.status === 'rejected') {
+          throw usersRead.reason;
+        }
+        if (groupsRead.status === 'rejected') {
+          throw groupsRead.reason;
+        }
+        usersResult = usersRead.value;
+        groupsResult = groupsRead.value;
+      }
+
+      this.orgMirror.replaceFromFullRead({
+        users: usersResult.users,
+        userMemberOf: usersResult.userMemberOf,
+        groups: groupsResult.groups,
+        groupMemberOf: groupsResult.groupMemberOf,
+        groupMember: groupsResult.groupMember,
+      });
+      const { users, groups } = await this.orgMirror.resolveChanged();
 
       const { markCommitComplete } = markReadComplete({ users, groups });
 
@@ -555,15 +589,6 @@ export class LdapOrgEntityProvider implements EntityProvider {
       });
     };
   }
-}
-
-function dnBelongsUnderBase(dn: string, baseDn: string): boolean {
-  const normalizedDn = dn.toLowerCase();
-  const normalizedBase = baseDn.toLowerCase();
-  return (
-    normalizedDn === normalizedBase ||
-    normalizedDn.endsWith(`,${normalizedBase}`)
-  );
 }
 
 async function createClients(

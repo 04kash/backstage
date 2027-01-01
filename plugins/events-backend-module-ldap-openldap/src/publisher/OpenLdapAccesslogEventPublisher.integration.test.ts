@@ -60,7 +60,7 @@ describe('OpenLDAP accesslog PoC integration', () => {
       subscribe: jest.fn(),
     };
 
-    const publisher = OpenLdapAccesslogEventPublisher.fromConfig({
+    const [publisher] = OpenLdapAccesslogEventPublisher.fromConfig({
       config: new ConfigReader({
         events: {
           modules: {
@@ -87,7 +87,7 @@ describe('OpenLDAP accesslog PoC integration', () => {
     expect(publisher).toBeDefined();
 
     // Bootstrap cursor past existing history.
-    await publisher!.pollOnce();
+    await publisher.pollOnce();
     expect(published).toHaveLength(0);
 
     const stamp = Date.now().toString();
@@ -105,7 +105,7 @@ describe('OpenLDAP accesslog PoC integration', () => {
     );
     await client.unbind();
 
-    const count = await publisher!.pollOnce();
+    const count = await publisher.pollOnce();
     expect(count).toBeGreaterThanOrEqual(1);
 
     const aliceEvents = published.filter(
@@ -141,7 +141,7 @@ describe('OpenLDAP accesslog PoC integration', () => {
       subscribe: jest.fn(),
     };
 
-    const publisher = OpenLdapAccesslogEventPublisher.fromConfig({
+    const [publisher] = OpenLdapAccesslogEventPublisher.fromConfig({
       config: new ConfigReader({
         events: {
           modules: {
@@ -165,7 +165,7 @@ describe('OpenLDAP accesslog PoC integration', () => {
       scheduler: mockServices.scheduler.mock(),
     });
 
-    await publisher!.pollOnce();
+    await publisher.pollOnce();
 
     const oldDn = 'uid=bob,ou=people,dc=example,dc=org';
     const newRdn = 'uid=bob.renamed';
@@ -178,7 +178,7 @@ describe('OpenLDAP accesslog PoC integration', () => {
 
       let found: LdapChangeEvent | undefined;
       for (let attempt = 0; attempt < 20 && !found; attempt++) {
-        await publisher!.pollOnce();
+        await publisher.pollOnce();
         found = published
           .map(e => e.eventPayload)
           .find(

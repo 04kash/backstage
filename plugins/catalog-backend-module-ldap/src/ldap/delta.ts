@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { Entity, GroupEntity, UserEntity } from '@backstage/catalog-model';
+import { GroupEntity, UserEntity } from '@backstage/catalog-model';
 import { Entry } from 'ldapts';
 import { GroupConfig, UserConfig, VendorConfig } from './config';
 import { LDAP_DN_ANNOTATION } from './constants';
@@ -22,6 +22,16 @@ import { LdapClient } from './client';
 import { defaultGroupTransformer, defaultUserTransformer } from './read';
 import { GroupTransformer, UserTransformer } from './types';
 import { LdapVendor } from './vendors';
+
+/** @internal */
+export type DeltaEntryUpdate = {
+  dn: string;
+  kind: 'User' | 'Group';
+  entity: UserEntity | GroupEntity;
+  userMemberOf?: string[];
+  groupMemberOf?: string[];
+  groupMembers?: string[];
+};
 
 /** @internal */
 export function rdnValue(dn: string): string {
@@ -99,72 +109,15 @@ async function searchConfiguredEntry(
   return searchEntries[0];
 }
 
-function memberNamesFromEntry(
-  entry: Entry,
-  vendor: LdapVendor,
-  attributeName: string | undefined,
-): string[] {
-  if (!attributeName) {
-    return [];
-  }
-  return vendor
-    .decodeStringAttribute(entry, attributeName)
-    .map(value => rdnValue(value))
-    .filter(Boolean);
-}
-
 /**
- * Applies membership and hierarchy fields for a group delta using only the
- * attributes on that group entry (and configured user/group bases).
+ * Reads one LDAP DN with configured filters/attributes for a catalog delta.
  *
- * Full-org `resolveOrgRelations` still runs on scheduled sync; this keeps
- * event deltas coherent for the changed group and its direct members.
- */
-function applyGroupDeltaRelations(
-  group: GroupEntity,
-  entry: Entry,
-  vendor: LdapVendor,
-  groupConfig: GroupConfig,
-  groupConfigs: GroupConfig[],
-): void {
-  const memberDns = groupConfig.map.members
-    ? vendor.decodeStringAttribute(entry, groupConfig.map.members)
-    : [];
-
-  const members: string[] = [];
-  const children: string[] = [];
-  for (const memberDn of memberDns) {
-    if (findGroupConfig(memberDn, groupConfigs)) {
-      children.push(rdnValue(memberDn));
-    } else {
-      members.push(rdnValue(memberDn));
-    }
-  }
-  group.spec.members = members;
-  group.spec.children = children;
-
-  if (groupConfig.map.memberOf) {
-    const parents = vendor
-      .decodeStringAttribute(entry, groupConfig.map.memberOf)
-      .map(value => rdnValue(value))
-      .filter(Boolean);
-    group.spec.parent = parents.length === 1 ? parents[0] : undefined;
-  } else {
-    group.spec.parent = undefined;
-  }
-}
-
-/**
- * Reads a single LDAP DN and transforms it into catalog entities for a delta.
- * Also returns related member users when the DN is a group.
- *
- * Honors the configured user/group search filter and attribute list. Entries
- * that exist but do not match the filter are reported as missing so consumers
- * can remove previously ingested entities.
+ * Returns a mirror update (relations empty on the entity; raw edges separate)
+ * or `missing: true` when the entry is absent or excluded by filter.
  *
  * @internal
  */
-export async function readLdapDeltaEntities(
+export async function readLdapDeltaEntry(
   client: LdapClient,
   dn: string,
   options: {
@@ -175,7 +128,7 @@ export async function readLdapDeltaEntities(
     groupTransformer?: GroupTransformer;
     kindHint?: 'user' | 'group' | 'unknown';
   },
-): Promise<{ entities: Entity[]; missing: boolean }> {
+): Promise<{ missing: true } | { missing: false; update: DeltaEntryUpdate }> {
   const vendor = await resolveVendor(client, options.vendor);
   const userTransformer = options.userTransformer ?? defaultUserTransformer;
   const groupTransformer = options.groupTransformer ?? defaultGroupTransformer;
@@ -190,22 +143,28 @@ export async function readLdapDeltaEntities(
       : undefined;
 
   if (!userConfig && !groupConfig) {
-    return { entities: [], missing: true };
+    return { missing: true };
   }
-
-  const entities: Entity[] = [];
 
   if (userConfig) {
     const entry = await searchConfiguredEntry(client, dn, userConfig.options);
     if (entry) {
-      const user = await userTransformer(vendor, userConfig, entry);
-      if (user) {
-        user.spec.memberOf = memberNamesFromEntry(
-          entry,
-          vendor,
-          userConfig.map.memberOf,
-        );
-        entities.push(user);
+      const entity = await userTransformer(vendor, userConfig, entry);
+      if (entity) {
+        entity.spec.memberOf = [];
+        const entryDn = entity.metadata.annotations?.[LDAP_DN_ANNOTATION] ?? dn;
+        const userMemberOf = userConfig.map.memberOf
+          ? vendor.decodeStringAttribute(entry, userConfig.map.memberOf)
+          : [];
+        return {
+          missing: false,
+          update: {
+            dn: entryDn,
+            kind: 'User',
+            entity,
+            userMemberOf,
+          },
+        };
       }
     }
   }
@@ -213,73 +172,73 @@ export async function readLdapDeltaEntities(
   if (groupConfig) {
     const entry = await searchConfiguredEntry(client, dn, groupConfig.options);
     if (entry) {
-      const group = await groupTransformer(vendor, groupConfig, entry);
-      if (group) {
-        applyGroupDeltaRelations(
-          group,
-          entry,
-          vendor,
-          groupConfig,
-          options.groups,
-        );
-        entities.push(group);
-
-        // Refresh direct member users so memberOf stays usable after
-        // membership changes.
-        const memberDns = groupConfig.map.members
-          ? vendor.decodeStringAttribute(entry, groupConfig.map.members)
-          : [];
-        for (const memberDn of memberDns) {
-          const memberUserConfig = findUserConfig(memberDn, options.users);
-          if (!memberUserConfig) {
-            continue;
-          }
-          const memberEntry = await searchConfiguredEntry(
-            client,
-            memberDn,
-            memberUserConfig.options,
-          );
-          if (!memberEntry) {
-            continue;
-          }
-          const memberUser = await userTransformer(
-            vendor,
-            memberUserConfig,
-            memberEntry,
-          );
-          if (memberUser) {
-            memberUser.spec.memberOf = memberNamesFromEntry(
-              memberEntry,
-              vendor,
-              memberUserConfig.map.memberOf,
-            );
-            entities.push(memberUser);
-          }
-        }
+      const entity = await groupTransformer(vendor, groupConfig, entry);
+      if (entity) {
+        entity.spec.members = undefined;
+        entity.spec.children = [];
+        entity.spec.parent = undefined;
+        const entryDn = entity.metadata.annotations?.[LDAP_DN_ANNOTATION] ?? dn;
+        return {
+          missing: false,
+          update: {
+            dn: entryDn,
+            kind: 'Group',
+            entity,
+            groupMemberOf: groupConfig.map.memberOf
+              ? vendor.decodeStringAttribute(entry, groupConfig.map.memberOf)
+              : [],
+            groupMembers: groupConfig.map.members
+              ? vendor.decodeStringAttribute(entry, groupConfig.map.members)
+              : [],
+          },
+        };
       }
     }
   }
 
-  return { entities, missing: entities.length === 0 };
+  return { missing: true };
 }
 
 /**
- * Builds a sparse entity used only for delta removals.
+ * @internal
+ * @deprecated Use {@link readLdapDeltaEntry}; kept for transitional call sites.
+ */
+export async function readLdapDeltaEntities(
+  client: LdapClient,
+  dn: string,
+  options: {
+    users: UserConfig[];
+    groups: GroupConfig[];
+    vendor?: VendorConfig;
+    userTransformer?: UserTransformer;
+    groupTransformer?: GroupTransformer;
+    kindHint?: 'user' | 'group' | 'unknown';
+  },
+): Promise<{ entities: Array<UserEntity | GroupEntity>; missing: boolean }> {
+  const result = await readLdapDeltaEntry(client, dn, options);
+  if (result.missing) {
+    return { entities: [], missing: true };
+  }
+  return { entities: [result.update.entity], missing: false };
+}
+
+/**
+ * Builds a sparse entity used only for delta removals with a known catalog name.
  *
  * @internal
  */
-export function sparseEntityForDn(
-  dn: string,
+export function sparseEntityForIdentity(
   kind: 'User' | 'Group',
+  name: string,
+  dn?: string,
 ): UserEntity | GroupEntity {
-  const name = rdnValue(dn);
   if (kind === 'User') {
     return {
       apiVersion: 'backstage.io/v1beta1',
       kind: 'User',
       metadata: {
         name,
-        annotations: { [LDAP_DN_ANNOTATION]: dn },
+        annotations: dn ? { [LDAP_DN_ANNOTATION]: dn } : {},
       },
       spec: {
         profile: {},
@@ -292,11 +251,22 @@ export function sparseEntityForDn(
     kind: 'Group',
     metadata: {
       name,
-      annotations: { [LDAP_DN_ANNOTATION]: dn },
+      annotations: dn ? { [LDAP_DN_ANNOTATION]: dn } : {},
     },
     spec: {
       type: 'team',
       children: [],
     },
   };
+}
+
+/**
+ * @internal
+ * @deprecated Prefer {@link sparseEntityForIdentity}.
+ */
+export function sparseEntityForDn(
+  dn: string,
+  kind: 'User' | 'Group',
+): UserEntity | GroupEntity {
+  return sparseEntityForIdentity(kind, rdnValue(dn), dn);
 }

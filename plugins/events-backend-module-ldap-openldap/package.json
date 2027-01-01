@@ -45,6 +45,7 @@
   "dependencies": {
     "@backstage/backend-plugin-api": "workspace:^",
     "@backstage/config": "workspace:^",
+    "@backstage/plugin-catalog-backend-module-ldap": "workspace:^",
     "@backstage/plugin-events-node": "workspace:^",
     "ldapts": "^8.0.6"
   },

@@ -4656,7 +4656,7 @@ __metadata:
   languageName: unknown
   linkType: soft
 
-"@backstage/plugin-catalog-backend-module-ldap@workspace:plugins/catalog-backend-module-ldap":
+"@backstage/plugin-catalog-backend-module-ldap@workspace:^, @backstage/plugin-catalog-backend-module-ldap@workspace:plugins/catalog-backend-module-ldap":
   version: 0.0.0-use.local
   resolution: "@backstage/plugin-catalog-backend-module-ldap@workspace:plugins/catalog-backend-module-ldap"
   dependencies:
@@ -5506,6 +5506,7 @@ __metadata:
     "@backstage/backend-test-utils": "workspace:^"
     "@backstage/cli": "workspace:^"
     "@backstage/config": "workspace:^"
+    "@backstage/plugin-catalog-backend-module-ldap": "workspace:^"
     "@backstage/plugin-events-node": "workspace:^"
     ldapts: "npm:^8.0.6"
   languageName: unknown

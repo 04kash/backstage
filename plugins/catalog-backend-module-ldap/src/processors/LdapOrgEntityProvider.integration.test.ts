@@ -39,8 +39,49 @@ async function ldapAvailable(): Promise<boolean> {
   }
 }
 
+function providerConfig() {
+  return new ConfigReader({
+    catalog: {
+      providers: {
+        ldapOrg: {
+          default: {
+            target: LDAP_URL,
+            bind: { dn: BIND_DN, secret: BIND_SECRET },
+            users: {
+              dn: 'ou=people,dc=example,dc=org',
+              options: { filter: '(uid=*)', scope: 'sub' },
+              map: {
+                rdn: 'uid',
+                name: 'uid',
+                displayName: 'cn',
+                email: 'mail',
+                memberOf: 'memberOf',
+              },
+            },
+            groups: {
+              dn: 'ou=groups,dc=example,dc=org',
+              options: { filter: '(cn=*)', scope: 'sub' },
+              map: {
+                rdn: 'cn',
+                name: 'cn',
+                displayName: 'cn',
+                members: 'member',
+                memberOf: 'memberOf',
+              },
+            },
+            schedule: {
+              frequency: { hours: 1 },
+              timeout: { minutes: 15 },
+            },
+          },
+        },
+      },
+    },
+  });
+}
+
 describe('LdapOrgEntityProvider live OpenLDAP PoC', () => {
-  it('applies a delta from a live change hint', async () => {
+  it('applies a delta from a live change hint after full sync seeds the mirror', async () => {
     if (!(await ldapAvailable())) {
       throw new Error(
         `OpenLDAP PoC is not reachable at ${LDAP_URL}. Start the docker compose harness first.`,
@@ -74,51 +115,15 @@ describe('LdapOrgEntityProvider live OpenLDAP PoC', () => {
       child: jest.fn().mockReturnThis(),
     } as unknown as LoggerService;
 
-    const [provider] = LdapOrgEntityProvider.fromConfig(
-      new ConfigReader({
-        catalog: {
-          providers: {
-            ldapOrg: {
-              default: {
-                target: LDAP_URL,
-                bind: { dn: BIND_DN, secret: BIND_SECRET },
-                users: {
-                  dn: 'ou=people,dc=example,dc=org',
-                  options: { filter: '(uid=*)', scope: 'sub' },
-                  map: {
-                    rdn: 'uid',
-                    name: 'uid',
-                    displayName: 'cn',
-                    email: 'mail',
-                    memberOf: 'memberOf',
-                  },
-                },
-                groups: {
-                  dn: 'ou=groups,dc=example,dc=org',
-                  options: { filter: '(cn=*)', scope: 'sub' },
-                  map: {
-                    rdn: 'cn',
-                    name: 'cn',
-                    displayName: 'cn',
-                    members: 'member',
-                  },
-                },
-                schedule: {
-                  frequency: { hours: 1 },
-                  timeout: { minutes: 15 },
-                },
-              },
-            },
-          },
-        },
-      }),
-      {
-        logger,
-        schedule: 'manual',
-      },
-    );
+    const [provider] = LdapOrgEntityProvider.fromConfig(providerConfig(), {
+      logger,
+      schedule: 'manual',
+    });
 
     await provider.connect(connection);
+    await provider.read({ logger });
+    connection.applyMutation.mockClear();
+
     await provider.onEvent({
       topic: 'ldap.change',
       eventPayload: {
@@ -129,27 +134,28 @@ describe('LdapOrgEntityProvider live OpenLDAP PoC', () => {
       },
     });
 
-    expect(connection.applyMutation).toHaveBeenCalledWith({
-      type: 'delta',
-      added: [
-        expect.objectContaining({
-          locationKey: 'ldap-org-provider:default',
-          entity: expect.objectContaining({
-            kind: 'User',
-            metadata: expect.objectContaining({ name: 'bob' }),
-            spec: expect.objectContaining({
-              profile: expect.objectContaining({
-                displayName: `Bob PoC ${stamp}`,
+    expect(connection.applyMutation).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'delta',
+        added: expect.arrayContaining([
+          expect.objectContaining({
+            locationKey: 'ldap-org-provider:default',
+            entity: expect.objectContaining({
+              kind: 'User',
+              metadata: expect.objectContaining({ name: 'bob' }),
+              spec: expect.objectContaining({
+                profile: expect.objectContaining({
+                  displayName: `Bob PoC ${stamp}`,
+                }),
               }),
             }),
           }),
-        }),
-      ],
-      removed: [],
-    });
+        ]),
+      }),
+    );
   });
 
-  it('applies rename and filter-miss deltas against live OpenLDAP', async () => {
+  it('renames and deletes using cached identity against live OpenLDAP', async () => {
     if (!(await ldapAvailable())) {
       throw new Error(
         `OpenLDAP PoC is not reachable at ${LDAP_URL}. Start the docker compose harness first.`,
@@ -175,52 +181,17 @@ describe('LdapOrgEntityProvider live OpenLDAP PoC', () => {
       child: jest.fn().mockReturnThis(),
     } as unknown as LoggerService;
 
-    const providerConfig = new ConfigReader({
-      catalog: {
-        providers: {
-          ldapOrg: {
-            default: {
-              target: LDAP_URL,
-              bind: { dn: BIND_DN, secret: BIND_SECRET },
-              users: {
-                dn: 'ou=people,dc=example,dc=org',
-                options: { filter: '(uid=*)', scope: 'sub' },
-                map: {
-                  rdn: 'uid',
-                  name: 'uid',
-                  displayName: 'cn',
-                  email: 'mail',
-                  memberOf: 'memberOf',
-                },
-              },
-              groups: {
-                dn: 'ou=groups,dc=example,dc=org',
-                options: { filter: '(cn=*)', scope: 'sub' },
-                map: {
-                  rdn: 'cn',
-                  name: 'cn',
-                  displayName: 'cn',
-                  members: 'member',
-                },
-              },
-              schedule: {
-                frequency: { hours: 1 },
-                timeout: { minutes: 15 },
-              },
-            },
-          },
-        },
-      },
+    const [provider] = LdapOrgEntityProvider.fromConfig(providerConfig(), {
+      logger,
+      schedule: 'manual',
     });
+    await provider.connect(connection);
+    await provider.read({ logger });
+    connection.applyMutation.mockClear();
 
     try {
       await client.modifyDN(oldDn, newRdn);
 
-      const [provider] = LdapOrgEntityProvider.fromConfig(providerConfig, {
-        logger,
-        schedule: 'manual',
-      });
-      await provider.connect(connection);
       await provider.onEvent({
         topic: 'ldap.change',
         eventPayload: {
@@ -232,107 +203,72 @@ describe('LdapOrgEntityProvider live OpenLDAP PoC', () => {
         },
       });
 
-      expect(connection.applyMutation).toHaveBeenCalledWith({
-        type: 'delta',
-        added: [
-          expect.objectContaining({
-            entity: expect.objectContaining({
-              kind: 'User',
-              metadata: expect.objectContaining({ name: 'bob.renamed' }),
+      expect(connection.applyMutation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'delta',
+          added: expect.arrayContaining([
+            expect.objectContaining({
+              entity: expect.objectContaining({
+                kind: 'User',
+                metadata: expect.objectContaining({ name: 'bob.renamed' }),
+              }),
             }),
-          }),
-        ],
-        removed: [
-          expect.objectContaining({
-            entity: expect.objectContaining({
-              kind: 'User',
-              metadata: expect.objectContaining({ name: 'bob' }),
+          ]),
+          removed: expect.arrayContaining([
+            expect.objectContaining({
+              entity: expect.objectContaining({
+                kind: 'User',
+                metadata: expect.objectContaining({ name: 'bob' }),
+              }),
             }),
-          }),
-        ],
-      });
-
-      // Filter-miss: entry exists but is excluded by the provider filter.
-      const [strictProvider] = LdapOrgEntityProvider.fromConfig(
-        new ConfigReader({
-          catalog: {
-            providers: {
-              ldapOrg: {
-                default: {
-                  target: LDAP_URL,
-                  bind: { dn: BIND_DN, secret: BIND_SECRET },
-                  users: {
-                    dn: 'ou=people,dc=example,dc=org',
-                    options: {
-                      filter: '(&(uid=*)(!(uid=bob.renamed)))',
-                      scope: 'sub',
-                    },
-                    map: {
-                      rdn: 'uid',
-                      name: 'uid',
-                      displayName: 'cn',
-                      email: 'mail',
-                      memberOf: 'memberOf',
-                    },
-                  },
-                  groups: {
-                    dn: 'ou=groups,dc=example,dc=org',
-                    options: { filter: '(cn=*)', scope: 'sub' },
-                    map: {
-                      rdn: 'cn',
-                      name: 'cn',
-                      displayName: 'cn',
-                      members: 'member',
-                    },
-                  },
-                  schedule: {
-                    frequency: { hours: 1 },
-                    timeout: { minutes: 15 },
-                  },
-                },
-              },
-            },
-          },
+          ]),
         }),
-        {
-          logger,
-          schedule: 'manual',
-        },
       );
-      const strictConnection = {
-        applyMutation: jest.fn(),
-        refresh: jest.fn(),
-      };
-      await strictProvider.connect(strictConnection);
-      await strictProvider.onEvent({
+
+      await client.del(newDn);
+      connection.applyMutation.mockClear();
+      await provider.onEvent({
         topic: 'ldap.change',
         eventPayload: {
-          operation: 'modify',
+          operation: 'delete',
           providerId: 'default',
           dn: newDn,
           objectClass: 'user',
         },
       });
 
-      expect(strictConnection.applyMutation).toHaveBeenCalledWith({
-        type: 'delta',
-        added: [],
-        removed: [
-          expect.objectContaining({
-            entity: expect.objectContaining({
-              kind: 'User',
-              metadata: expect.objectContaining({ name: 'bob.renamed' }),
+      expect(connection.applyMutation).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'delta',
+          removed: expect.arrayContaining([
+            expect.objectContaining({
+              entity: expect.objectContaining({
+                kind: 'User',
+                metadata: expect.objectContaining({ name: 'bob.renamed' }),
+              }),
             }),
-          }),
-        ],
+          ]),
+        }),
+      );
+
+      await client.add(oldDn, {
+        objectClass: ['inetOrgPerson', 'organizationalPerson', 'person'],
+        uid: 'bob',
+        cn: 'Bob',
+        sn: 'Bob',
+        mail: 'bob@example.org',
       });
     } finally {
       try {
         await client.modifyDN(newDn, 'uid=bob');
       } catch {
-        // Best-effort restore for later tests.
+        // ignore
       }
-      await client.unbind();
+      try {
+        await client.unbind();
+      } catch {
+        // ignore
+      }
     }
   });
 });

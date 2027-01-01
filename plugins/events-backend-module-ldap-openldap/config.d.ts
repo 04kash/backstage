@@ -23,61 +23,142 @@ export interface Config {
       /**
        * @visibility backend
        */
-      ldapOpenldap?: {
-        /**
-         * LDAP provider id that catalog consumers should match.
-         * @visibility backend
-         */
-        providerId: string;
-        /**
-         * LDAP URL, e.g. ldap://localhost:389
-         * @visibility backend
-         */
-        target: string;
-        /**
-         * Bind credentials used to read cn=accesslog and optionally the DIT.
-         * @visibility backend
-         */
-        bind: {
-          /**
-           * @visibility backend
-           */
-          dn: string;
-          /**
-           * @visibility secret
-           */
-          secret: string;
-        };
-        /**
-         * Accesslog search base. Defaults to cn=accesslog.
-         * @visibility backend
-         */
-        accesslogDn?: string;
-        /**
-         * Optional user search-base suffixes used to classify change DNs.
-         * @visibility backend
-         */
-        userBaseDns?: string[];
-        /**
-         * Optional group search-base suffixes used to classify change DNs.
-         * @visibility backend
-         */
-        groupBaseDns?: string[];
-        /**
-         * How often to poll the accesslog.
-         * @visibility backend
-         */
-        schedule?: {
-          /**
-           * @visibility backend
-           */
-          frequency?: string | { minutes?: number; seconds?: number };
-          /**
-           * @visibility backend
-           */
-          timeout?: string | { minutes?: number; seconds?: number };
-        };
-      };
+      ldapOpenldap?:
+        | {
+            /**
+             * Multi-provider map. Keys are catalog LDAP provider ids.
+             * @visibility backend
+             */
+            providers: {
+              [providerId: string]: {
+                /**
+                 * @visibility backend
+                 */
+                target: string;
+                /**
+                 * @visibility backend
+                 */
+                bind: {
+                  /**
+                   * @visibility backend
+                   */
+                  dn: string;
+                  /**
+                   * @visibility secret
+                   */
+                  secret: string;
+                };
+                /**
+                 * @visibility backend
+                 */
+                tls?: {
+                  /**
+                   * @visibility backend
+                   */
+                  rejectUnauthorized?: boolean;
+                  /**
+                   * @visibility backend
+                   */
+                  keys?: string;
+                  /**
+                   * @visibility backend
+                   */
+                  certs?: string;
+                };
+                /**
+                 * @visibility backend
+                 */
+                accesslogDn?: string;
+                /**
+                 * @visibility backend
+                 */
+                userBaseDns?: string[];
+                /**
+                 * @visibility backend
+                 */
+                groupBaseDns?: string[];
+                /**
+                 * @visibility backend
+                 */
+                schedule?: {
+                  /**
+                   * @visibility backend
+                   */
+                  frequency?: string | { minutes?: number; seconds?: number };
+                  /**
+                   * @visibility backend
+                   */
+                  timeout?: string | { minutes?: number; seconds?: number };
+                };
+              };
+            };
+          }
+        | {
+            /**
+             * Legacy single-provider shape.
+             * @visibility backend
+             */
+            providerId: string;
+            /**
+             * @visibility backend
+             */
+            target: string;
+            /**
+             * @visibility backend
+             */
+            bind: {
+              /**
+               * @visibility backend
+               */
+              dn: string;
+              /**
+               * @visibility secret
+               */
+              secret: string;
+            };
+            /**
+             * @visibility backend
+             */
+            tls?: {
+              /**
+               * @visibility backend
+               */
+              rejectUnauthorized?: boolean;
+              /**
+               * @visibility backend
+               */
+              keys?: string;
+              /**
+               * @visibility backend
+               */
+              certs?: string;
+            };
+            /**
+             * @visibility backend
+             */
+            accesslogDn?: string;
+            /**
+             * @visibility backend
+             */
+            userBaseDns?: string[];
+            /**
+             * @visibility backend
+             */
+            groupBaseDns?: string[];
+            /**
+             * @visibility backend
+             */
+            schedule?: {
+              /**
+               * @visibility backend
+               */
+              frequency?: string | { minutes?: number; seconds?: number };
+              /**
+               * @visibility backend
+               */
+              timeout?: string | { minutes?: number; seconds?: number };
+            };
+          };
     };
   };
 }
