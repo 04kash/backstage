@@ -150,8 +150,9 @@ export class OpenLdapAccesslogEventPublisher {
           'reqResult',
           'reqEntryUUID',
           'entryUUID',
-          'reqOld',
+          'reqNewRDN',
           'reqNewSuperior',
+          'reqDeleteOldRDN',
         ],
         paged: {
           pageSize: 200,

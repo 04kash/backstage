@@ -165,6 +165,8 @@ export interface LdapOrgEntityProviderLegacyOptions {
 export class LdapOrgEntityProvider implements EntityProvider {
   private connection?: EntityProviderConnection;
   private scheduleFn?: () => Promise<void>;
+  private consecutiveEventFailures = 0;
+  private static readonly EVENT_FAILURE_FULL_SYNC_THRESHOLD = 3;
 
   static fromConfig(
     configRoot: Config,
@@ -291,7 +293,7 @@ export class LdapOrgEntityProvider implements EntityProvider {
       throw new Error('Not initialized');
     }
 
-    const event = params.eventPayload as LdapChangeEvent;
+    const event = this.parseChangeEvent(params.eventPayload);
     if (!event || event.providerId !== this.options.id) {
       return;
     }
@@ -301,6 +303,58 @@ export class LdapOrgEntityProvider implements EntityProvider {
       dn: event.dn,
       operation: event.operation,
     });
+
+    try {
+      await this.processChangeEvent(event, logger);
+      this.consecutiveEventFailures = 0;
+    } catch (error) {
+      this.consecutiveEventFailures += 1;
+      logger.error(
+        `Failed to process LDAP change event for ${event.dn} ` +
+          `(${this.consecutiveEventFailures} consecutive failure(s))`,
+        error as Error,
+      );
+
+      if (
+        this.consecutiveEventFailures >=
+        LdapOrgEntityProvider.EVENT_FAILURE_FULL_SYNC_THRESHOLD
+      ) {
+        logger.warn(
+          'Forcing a full LDAP sync after repeated event processing failures',
+        );
+        this.consecutiveEventFailures = 0;
+        await this.read({ logger });
+      }
+    }
+  }
+
+  private parseChangeEvent(payload: unknown): LdapChangeEvent | undefined {
+    if (!payload || typeof payload !== 'object') {
+      return undefined;
+    }
+    const event = payload as Partial<LdapChangeEvent>;
+    if (
+      typeof event.providerId !== 'string' ||
+      typeof event.dn !== 'string' ||
+      !event.dn ||
+      (event.operation !== 'add' &&
+        event.operation !== 'modify' &&
+        event.operation !== 'delete' &&
+        event.operation !== 'rename')
+    ) {
+      return undefined;
+    }
+    return event as LdapChangeEvent;
+  }
+
+  private async processChangeEvent(
+    event: LdapChangeEvent,
+    logger: LoggerService,
+  ): Promise<void> {
+    if (!this.connection) {
+      throw new Error('Not initialized');
+    }
+
     logger.info(`Processing LDAP change event for ${event.dn}`);
 
     const locationKey = `ldap-org-provider:${this.options.id}`;
@@ -347,19 +401,34 @@ export class LdapOrgEntityProvider implements EntityProvider {
         },
       );
 
+      const removed: Array<{ locationKey: string; entity: Entity }> = [];
+      if (event.operation === 'rename' && event.previousDn) {
+        const previousKind =
+          this.kindFromEvent({ ...event, dn: event.previousDn }) ??
+          this.kindFromEvent(event);
+        if (previousKind) {
+          removed.push({
+            locationKey,
+            entity: sparseEntityForDn(event.previousDn, previousKind),
+          });
+        }
+      }
+
       if (missing || entities.length === 0) {
-        // Entry gone between hint and read — treat as delete when possible.
+        // Entry gone between hint and read, or no longer matches the
+        // configured filter — remove the target (and previous DN on rename).
         const kind = this.kindFromEvent(event);
         if (kind) {
+          removed.push({
+            locationKey,
+            entity: sparseEntityForDn(event.dn, kind),
+          });
+        }
+        if (removed.length > 0) {
           await this.connection.applyMutation({
             type: 'delta',
             added: [],
-            removed: [
-              {
-                locationKey,
-                entity: sparseEntityForDn(event.dn, kind),
-              },
-            ],
+            removed,
           });
         }
         return;
@@ -371,7 +440,7 @@ export class LdapOrgEntityProvider implements EntityProvider {
           locationKey,
           entity: withLocations(this.options.id, entity),
         })),
-        removed: [],
+        removed,
       });
     } finally {
       await client.unbind();

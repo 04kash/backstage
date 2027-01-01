@@ -80,6 +80,29 @@ function classifyDn(
 }
 
 /**
+ * Builds the post-rename DN from OpenLDAP accesslog modrdn fields.
+ *
+ * OpenLDAP records the pre-rename DN in `reqDN`, the new RDN in `reqNewRDN`,
+ * and an optional new parent in `reqNewSuperior`.
+ *
+ * @internal
+ */
+export function computeRenamedDn(
+  previousDn: string,
+  newRdn: string,
+  newSuperior?: string,
+): string {
+  if (newSuperior) {
+    return `${newRdn},${newSuperior}`;
+  }
+  const comma = previousDn.indexOf(',');
+  if (comma < 0) {
+    return newRdn;
+  }
+  return `${newRdn}${previousDn.slice(comma)}`;
+}
+
+/**
  * Maps an OpenLDAP accesslog audit entry into a catalog change hint.
  *
  * @public
@@ -98,15 +121,21 @@ export function mapAccesslogEntry(
   }
 
   const operation = mapOperation(entry);
-  const dn = asString(entry.reqDN);
-  if (!operation || !dn) {
+  const reqDn = asString(entry.reqDN);
+  if (!operation || !reqDn) {
     return undefined;
   }
 
-  const previousDn =
-    operation === 'rename'
-      ? asString(entry.reqOld) ?? asString(entry.reqNewSuperior)
-      : undefined;
+  let dn = reqDn;
+  let previousDn: string | undefined;
+  if (operation === 'rename') {
+    const newRdn = asString(entry.reqNewRDN);
+    if (!newRdn) {
+      return undefined;
+    }
+    previousDn = reqDn;
+    dn = computeRenamedDn(reqDn, newRdn, asString(entry.reqNewSuperior));
+  }
 
   return {
     operation,

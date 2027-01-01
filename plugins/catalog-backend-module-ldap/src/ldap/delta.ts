@@ -67,6 +67,38 @@ async function resolveVendor(
   };
 }
 
+function searchFilter(filter: UserConfig['options']['filter']): string {
+  if (typeof filter === 'string' && filter.length > 0) {
+    return filter;
+  }
+  return '(objectClass=*)';
+}
+
+function searchAttributes(
+  attributes: UserConfig['options']['attributes'],
+): string[] | undefined {
+  if (!attributes || attributes === '*') {
+    return undefined;
+  }
+  if (Array.isArray(attributes)) {
+    return attributes.length > 0 ? attributes.map(String) : undefined;
+  }
+  return [String(attributes)];
+}
+
+async function searchConfiguredEntry(
+  client: LdapClient,
+  dn: string,
+  options: UserConfig['options'] | GroupConfig['options'],
+): Promise<Entry | undefined> {
+  const { searchEntries } = await client.search(dn, {
+    scope: 'base',
+    filter: searchFilter(options.filter),
+    attributes: searchAttributes(options.attributes),
+  });
+  return searchEntries[0];
+}
+
 function memberNamesFromEntry(
   entry: Entry,
   vendor: LdapVendor,
@@ -82,8 +114,53 @@ function memberNamesFromEntry(
 }
 
 /**
+ * Applies membership and hierarchy fields for a group delta using only the
+ * attributes on that group entry (and configured user/group bases).
+ *
+ * Full-org `resolveOrgRelations` still runs on scheduled sync; this keeps
+ * event deltas coherent for the changed group and its direct members.
+ */
+function applyGroupDeltaRelations(
+  group: GroupEntity,
+  entry: Entry,
+  vendor: LdapVendor,
+  groupConfig: GroupConfig,
+  groupConfigs: GroupConfig[],
+): void {
+  const memberDns = groupConfig.map.members
+    ? vendor.decodeStringAttribute(entry, groupConfig.map.members)
+    : [];
+
+  const members: string[] = [];
+  const children: string[] = [];
+  for (const memberDn of memberDns) {
+    if (findGroupConfig(memberDn, groupConfigs)) {
+      children.push(rdnValue(memberDn));
+    } else {
+      members.push(rdnValue(memberDn));
+    }
+  }
+  group.spec.members = members;
+  group.spec.children = children;
+
+  if (groupConfig.map.memberOf) {
+    const parents = vendor
+      .decodeStringAttribute(entry, groupConfig.map.memberOf)
+      .map(value => rdnValue(value))
+      .filter(Boolean);
+    group.spec.parent = parents.length === 1 ? parents[0] : undefined;
+  } else {
+    group.spec.parent = undefined;
+  }
+}
+
+/**
  * Reads a single LDAP DN and transforms it into catalog entities for a delta.
- * Also returns related member users when the DN is a group (PoC-quality).
+ * Also returns related member users when the DN is a group.
+ *
+ * Honors the configured user/group search filter and attribute list. Entries
+ * that exist but do not match the filter are reported as missing so consumers
+ * can remove previously ingested entities.
  *
  * @internal
  */
@@ -116,74 +193,68 @@ export async function readLdapDeltaEntities(
     return { entities: [], missing: true };
   }
 
-  const { searchEntries } = await client.search(dn, {
-    scope: 'base',
-    filter: '(objectClass=*)',
-    attributes: ['*', '+'],
-  });
-
-  if (searchEntries.length === 0) {
-    return { entities: [], missing: true };
-  }
-
-  const entry = searchEntries[0];
   const entities: Entity[] = [];
 
   if (userConfig) {
-    const user = await userTransformer(vendor, userConfig, entry);
-    if (user) {
-      user.spec.memberOf = memberNamesFromEntry(
-        entry,
-        vendor,
-        userConfig.map.memberOf,
-      );
-      entities.push(user);
+    const entry = await searchConfiguredEntry(client, dn, userConfig.options);
+    if (entry) {
+      const user = await userTransformer(vendor, userConfig, entry);
+      if (user) {
+        user.spec.memberOf = memberNamesFromEntry(
+          entry,
+          vendor,
+          userConfig.map.memberOf,
+        );
+        entities.push(user);
+      }
     }
   }
 
   if (groupConfig) {
-    const group = await groupTransformer(vendor, groupConfig, entry);
-    if (group) {
-      group.spec.members = memberNamesFromEntry(
-        entry,
-        vendor,
-        groupConfig.map.members,
-      );
-      group.spec.parent = undefined;
-      group.spec.children = [];
-      entities.push(group);
-
-      // Best-effort: refresh direct member users so memberOf stays usable.
-      const memberDns = vendor.decodeStringAttribute(
-        entry,
-        groupConfig.map.members,
-      );
-      for (const memberDn of memberDns) {
-        const memberUserConfig = findUserConfig(memberDn, options.users);
-        if (!memberUserConfig) {
-          continue;
-        }
-        const memberSearch = await client.search(memberDn, {
-          scope: 'base',
-          filter: '(objectClass=*)',
-          attributes: ['*', '+'],
-        });
-        const memberEntry = memberSearch.searchEntries[0];
-        if (!memberEntry) {
-          continue;
-        }
-        const memberUser = await userTransformer(
+    const entry = await searchConfiguredEntry(client, dn, groupConfig.options);
+    if (entry) {
+      const group = await groupTransformer(vendor, groupConfig, entry);
+      if (group) {
+        applyGroupDeltaRelations(
+          group,
+          entry,
           vendor,
-          memberUserConfig,
-          memberEntry,
+          groupConfig,
+          options.groups,
         );
-        if (memberUser) {
-          memberUser.spec.memberOf = memberNamesFromEntry(
-            memberEntry,
-            vendor,
-            memberUserConfig.map.memberOf,
+        entities.push(group);
+
+        // Refresh direct member users so memberOf stays usable after
+        // membership changes.
+        const memberDns = groupConfig.map.members
+          ? vendor.decodeStringAttribute(entry, groupConfig.map.members)
+          : [];
+        for (const memberDn of memberDns) {
+          const memberUserConfig = findUserConfig(memberDn, options.users);
+          if (!memberUserConfig) {
+            continue;
+          }
+          const memberEntry = await searchConfiguredEntry(
+            client,
+            memberDn,
+            memberUserConfig.options,
           );
-          entities.push(memberUser);
+          if (!memberEntry) {
+            continue;
+          }
+          const memberUser = await userTransformer(
+            vendor,
+            memberUserConfig,
+            memberEntry,
+          );
+          if (memberUser) {
+            memberUser.spec.memberOf = memberNamesFromEntry(
+              memberEntry,
+              vendor,
+              memberUserConfig.map.memberOf,
+            );
+            entities.push(memberUser);
+          }
         }
       }
     }

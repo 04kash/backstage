@@ -3,6 +3,12 @@
 PoC events-backend module that polls OpenLDAP `cn=accesslog` and publishes
 `ldap.change` hints for `@backstage/plugin-catalog-backend-module-ldap`.
 
+The catalog consumer treats payloads as **hints only**: it re-queries LDAP with
+the configured filters/attributes, handles add/modify/delete/rename (including
+removing the previous DN on rename), refreshes direct group members, and falls
+back to a full sync after repeated processing failures. Scheduled full sync
+remains the reconciliation path for org-wide relation consistency.
+
 This is spike-quality code for RHIDP-13251. The accesslog cursor is in-memory;
 production must persist it for multi-replica deployments.
 

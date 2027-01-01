@@ -121,4 +121,91 @@ describe('OpenLDAP accesslog PoC integration', () => {
       operation: 'modify',
     });
   });
+
+  it('publishes a rename hint after a live LDAP modrdn', async () => {
+    if (!(await ldapAvailable())) {
+      throw new Error(
+        `OpenLDAP PoC is not reachable at ${LDAP_URL}. Start the docker compose harness first.`,
+      );
+    }
+
+    const published: Array<{ topic: string; eventPayload: LdapChangeEvent }> =
+      [];
+    const events = {
+      publish: async (params: {
+        topic: string;
+        eventPayload: LdapChangeEvent;
+      }) => {
+        published.push(params);
+      },
+      subscribe: jest.fn(),
+    };
+
+    const publisher = OpenLdapAccesslogEventPublisher.fromConfig({
+      config: new ConfigReader({
+        events: {
+          modules: {
+            ldapOpenldap: {
+              providerId: 'default',
+              target: LDAP_URL,
+              bind: { dn: BIND_DN, secret: BIND_SECRET },
+              accesslogDn: 'cn=accesslog',
+              userBaseDns: ['ou=people,dc=example,dc=org'],
+              groupBaseDns: ['ou=groups,dc=example,dc=org'],
+              schedule: {
+                frequency: { seconds: 5 },
+                timeout: { seconds: 30 },
+              },
+            },
+          },
+        },
+      }),
+      events: events as any,
+      logger: mockServices.logger.mock(),
+      scheduler: mockServices.scheduler.mock(),
+    });
+
+    await publisher!.pollOnce();
+
+    const oldDn = 'uid=bob,ou=people,dc=example,dc=org';
+    const newRdn = 'uid=bob.renamed';
+    const newDn = 'uid=bob.renamed,ou=people,dc=example,dc=org';
+
+    const client = new Client({ url: LDAP_URL });
+    await client.bind(BIND_DN, BIND_SECRET);
+    try {
+      await client.modifyDN(oldDn, newRdn);
+
+      let found: LdapChangeEvent | undefined;
+      for (let attempt = 0; attempt < 20 && !found; attempt++) {
+        await publisher!.pollOnce();
+        found = published
+          .map(e => e.eventPayload)
+          .find(
+            e =>
+              e.operation === 'rename' &&
+              e.dn === newDn &&
+              e.previousDn === oldDn,
+          );
+        if (!found) {
+          await new Promise(r => setTimeout(r, 50));
+        }
+      }
+
+      expect(found).toMatchObject({
+        operation: 'rename',
+        providerId: 'default',
+        dn: newDn,
+        previousDn: oldDn,
+        objectClass: 'user',
+      });
+    } finally {
+      try {
+        await client.modifyDN(newDn, 'uid=bob');
+      } catch {
+        // Best-effort restore for later tests.
+      }
+      await client.unbind();
+    }
+  });
 });

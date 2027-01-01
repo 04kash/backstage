@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-import { mapAccesslogEntry } from './mapAccesslogEntry';
+import { computeRenamedDn, mapAccesslogEntry } from './mapAccesslogEntry';
 
 describe('mapAccesslogEntry', () => {
   const bases = {
@@ -79,5 +79,67 @@ describe('mapAccesslogEntry', () => {
         bases,
       ),
     ).toBeUndefined();
+  });
+
+  it('maps modrdn to rename with previous and new DN', () => {
+    expect(
+      mapAccesslogEntry(
+        {
+          dn: 'reqStart=20260101120003.000000Z,cn=accesslog',
+          objectClass: ['auditModrdn', 'auditWrite'],
+          reqType: 'modrdn',
+          reqDN: 'uid=alice,ou=people,dc=example,dc=org',
+          reqNewRDN: 'uid=alice.smith',
+          reqResult: '0',
+          reqStart: '20260101120003.000000Z',
+        },
+        bases,
+      ),
+    ).toEqual({
+      operation: 'rename',
+      providerId: 'default',
+      dn: 'uid=alice.smith,ou=people,dc=example,dc=org',
+      previousDn: 'uid=alice,ou=people,dc=example,dc=org',
+      objectClass: 'user',
+      reqStart: '20260101120003.000000Z',
+    });
+  });
+
+  it('maps modrdn with a new superior', () => {
+    expect(
+      mapAccesslogEntry(
+        {
+          dn: 'reqStart=20260101120004.000000Z,cn=accesslog',
+          objectClass: ['auditModrdn', 'auditWrite'],
+          reqType: 'modrdn',
+          reqDN: 'uid=bob,ou=people,dc=example,dc=org',
+          reqNewRDN: 'uid=bob',
+          reqNewSuperior: 'ou=contractors,dc=example,dc=org',
+          reqResult: '0',
+          reqStart: '20260101120004.000000Z',
+        },
+        bases,
+      ),
+    ).toMatchObject({
+      operation: 'rename',
+      previousDn: 'uid=bob,ou=people,dc=example,dc=org',
+      dn: 'uid=bob,ou=contractors,dc=example,dc=org',
+    });
+  });
+
+  it('computes renamed DNs', () => {
+    expect(
+      computeRenamedDn(
+        'uid=alice,ou=people,dc=example,dc=org',
+        'uid=alice.smith',
+      ),
+    ).toBe('uid=alice.smith,ou=people,dc=example,dc=org');
+    expect(
+      computeRenamedDn(
+        'uid=alice,ou=people,dc=example,dc=org',
+        'uid=alice',
+        'ou=alumni,dc=example,dc=org',
+      ),
+    ).toBe('uid=alice,ou=alumni,dc=example,dc=org');
   });
 });

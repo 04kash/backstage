@@ -167,4 +167,143 @@ describe('LdapOrgEntityProvider events', () => {
       ],
     });
   });
+
+  it('removes the previous DN and adds the new entity on rename', async () => {
+    const unbind = jest.fn();
+    jest.spyOn(LdapClient, 'create').mockResolvedValue({
+      unbind,
+    } as unknown as LdapClient);
+    (readLdapDeltaEntities as jest.Mock).mockResolvedValue({
+      missing: false,
+      entities: [
+        {
+          apiVersion: 'backstage.io/v1beta1',
+          kind: 'User',
+          metadata: {
+            name: 'alice.smith',
+            annotations: {
+              'backstage.io/ldap-dn':
+                'uid=alice.smith,ou=people,dc=example,dc=org',
+            },
+          },
+          spec: { profile: {}, memberOf: [] },
+        },
+      ],
+    });
+
+    const connection = { applyMutation: jest.fn(), refresh: jest.fn() };
+    const logger = {
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      child: jest.fn().mockReturnThis(),
+    } as unknown as LoggerService;
+
+    const [provider] = LdapOrgEntityProvider.fromConfig(config, {
+      logger,
+      schedule: 'manual',
+    });
+    await provider.connect(connection);
+
+    await provider.onEvent({
+      topic: 'ldap.change',
+      eventPayload: {
+        operation: 'rename',
+        providerId: 'default',
+        dn: 'uid=alice.smith,ou=people,dc=example,dc=org',
+        previousDn: 'uid=alice,ou=people,dc=example,dc=org',
+        objectClass: 'user',
+      },
+    });
+
+    expect(connection.applyMutation).toHaveBeenCalledWith({
+      type: 'delta',
+      added: [
+        expect.objectContaining({
+          entity: expect.objectContaining({
+            metadata: expect.objectContaining({ name: 'alice.smith' }),
+          }),
+        }),
+      ],
+      removed: [
+        expect.objectContaining({
+          entity: expect.objectContaining({
+            kind: 'User',
+            metadata: expect.objectContaining({ name: 'alice' }),
+          }),
+        }),
+      ],
+    });
+  });
+
+  it('forces a full sync after repeated event failures', async () => {
+    const unbind = jest.fn();
+    jest.spyOn(LdapClient, 'create').mockResolvedValue({
+      unbind,
+    } as unknown as LdapClient);
+    (readLdapDeltaEntities as jest.Mock).mockRejectedValue(
+      new Error('ldap unavailable'),
+    );
+
+    const connection = { applyMutation: jest.fn(), refresh: jest.fn() };
+    const logger = {
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      child: jest.fn().mockReturnThis(),
+    } as unknown as LoggerService;
+
+    const [provider] = LdapOrgEntityProvider.fromConfig(config, {
+      logger,
+      schedule: 'manual',
+    });
+    await provider.connect(connection);
+
+    const readSpy = jest
+      .spyOn(provider, 'read')
+      .mockResolvedValue(undefined as void);
+
+    const failingEvent = {
+      topic: 'ldap.change',
+      eventPayload: {
+        operation: 'modify',
+        providerId: 'default',
+        dn: 'uid=alice,ou=people,dc=example,dc=org',
+        objectClass: 'user',
+      },
+    };
+
+    await provider.onEvent(failingEvent);
+    await provider.onEvent(failingEvent);
+    expect(readSpy).not.toHaveBeenCalled();
+
+    await provider.onEvent(failingEvent);
+    expect(readSpy).toHaveBeenCalledTimes(1);
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('Forcing a full LDAP sync'),
+    );
+  });
+
+  it('ignores invalid event payloads', async () => {
+    const connection = { applyMutation: jest.fn(), refresh: jest.fn() };
+    const logger = {
+      info: jest.fn(),
+      warn: jest.fn(),
+      error: jest.fn(),
+      child: jest.fn().mockReturnThis(),
+    } as unknown as LoggerService;
+
+    const [provider] = LdapOrgEntityProvider.fromConfig(config, {
+      logger,
+      schedule: 'manual',
+    });
+    await provider.connect(connection);
+
+    await provider.onEvent({
+      topic: 'ldap.change',
+      eventPayload: { providerId: 'default' },
+    });
+
+    expect(connection.applyMutation).not.toHaveBeenCalled();
+  });
 });
