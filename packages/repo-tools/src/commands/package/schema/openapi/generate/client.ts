@@ -32,6 +32,7 @@ import {
   toGeneratorAdditionalProperties,
 } from '../../../../../lib/openapi/helpers';
 import { writeManifest } from '../../../../../lib/openapi/manifest';
+import { preserveCopyrightYears } from '../../../../../lib/openapi/preserveCopyrightYears';
 
 async function generate(
   outputDirectory: string,
@@ -48,6 +49,9 @@ async function generate(
   });
   const generatorKey = await getOpenApiGeneratorKey(resolvedOpenapiPath);
 
+  const restoreCopyrightYears = await preserveCopyrightYears(
+    resolve(resolvedOutputDirectory, '..'),
+  );
   const organizeImportsInDirectory = createImportOrganizer();
   await fs.emptyDir(resolvedOutputDirectory);
 
@@ -60,6 +64,8 @@ async function generate(
     [
       'node',
       require.resolve('@openapitools/openapi-generator-cli/main.js'),
+      '--openapitools',
+      resolvePackagePath(import.meta.url, 'openapitools.json'),
       'generate',
       '-i',
       resolvedOpenapiPath,
@@ -88,7 +94,7 @@ async function generate(
 
   await fs.writeFile(
     resolve(parentDirectory, 'index.ts'),
-    `//\nexport * from './generated';\n`,
+    `export * from './generated';\n`,
   );
 
   // Merge duplicate imports and remove unused ones in generated files
@@ -98,6 +104,7 @@ async function generate(
     ['yarn', 'backstage-cli', 'package', 'lint', '--fix', parentDirectory],
     { signal: abortSignal?.signal },
   );
+  await restoreCopyrightYears();
 
   fs.removeSync(resolve(resolvedOutputDirectory, '.openapi-generator-ignore'));
   fs.removeSync(resolve(resolvedOutputDirectory, '.gitattributes'));

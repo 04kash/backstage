@@ -24,6 +24,7 @@ import { DefaultProviderDatabase } from './DefaultProviderDatabase';
 import { applyDatabaseMigrations } from './migrations';
 import { DbRefreshStateReferencesRow, DbRefreshStateRow } from './tables';
 import { LoggerService } from '@backstage/backend-plugin-api';
+import { PrepareUnprocessedEntitiesOptions, Transaction } from './types';
 import { generateStableHash } from './util';
 
 jest.setTimeout(60_000);
@@ -57,10 +58,10 @@ describe('DefaultProviderDatabase mutation preparation', () => {
         }));
         const prepared = await db.prepareUnprocessedEntities(
           type === 'full'
-            ? { type, sourceKey: 'test', items }
+            ? { type, sourceKey: 'test', entities: items }
             : { type, sourceKey: 'test', added: items, removed: [] },
         );
-        expect(prepared.preparedItems).toHaveLength(items.length);
+        expect(prepared.items).toHaveLength(items.length);
       } finally {
         nowSpy.mockRestore();
       }
@@ -102,10 +103,7 @@ describe('DefaultProviderDatabase mutation preparation', () => {
       }
 
       expect(prepared.removed).toEqual(
-        removed.map((_, index) => ({
-          entityRef: `component:default/component-${index}`,
-          locationKey: undefined,
-        })),
+        removed.map((_, index) => `component:default/component-${index}`),
       );
     } finally {
       nowSpy.mockRestore();
@@ -145,7 +143,7 @@ describe('DefaultProviderDatabase mutation preparation', () => {
         throw new Error('Expected a prepared delta mutation');
       }
 
-      expect(prepared.removed).toEqual(removed);
+      expect(prepared.removed).toEqual(removed.map(item => item.entityRef));
       expect(eventLoopTurnCompleted).toBe(false);
     } finally {
       nowSpy.mockRestore();
@@ -169,6 +167,17 @@ describe.each(databases.eachSupportedId())(
           logger,
         }),
       };
+    }
+
+    async function replace(
+      db: DefaultProviderDatabase,
+      tx: Transaction,
+      mutation: PrepareUnprocessedEntitiesOptions,
+    ) {
+      await db.replaceUnprocessedEntities(
+        tx,
+        await db.prepareUnprocessedEntities(mutation),
+      );
     }
 
     const insertRefRow = async (db: Knex, ref: DbRefreshStateReferencesRow) => {
@@ -201,7 +210,7 @@ describe.each(databases.eachSupportedId())(
         const prepared = await db.prepareUnprocessedEntities({
           type: 'full',
           sourceKey: 'test',
-          items: [
+          entities: [
             {
               entity: {
                 apiVersion: 'backstage.io/v1alpha1',
@@ -211,10 +220,7 @@ describe.each(databases.eachSupportedId())(
             },
           ],
         });
-        if (prepared.type !== 'full' || !prepared.preparedItems) {
-          throw new Error('Expected a prepared full mutation');
-        }
-        prepared.preparedItems[0].entityRef = 'component:default/prepared';
+        prepared.items[0].entityRef = 'component:default/prepared';
 
         await db.transaction(tx => db.replaceUnprocessedEntities(tx, prepared));
 
@@ -262,10 +268,10 @@ describe.each(databases.eachSupportedId())(
         });
 
         await db.transaction(tx =>
-          db.replaceUnprocessedEntities(tx, {
+          replace(db, tx, {
             type: 'full',
             sourceKey: 'config',
-            items: [
+            entities: [
               {
                 entity: {
                   apiVersion: '1.0.0',
@@ -375,10 +381,10 @@ describe.each(databases.eachSupportedId())(
         });
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'full',
             sourceKey: 'config',
-            items: [
+            entities: [
               {
                 entity: {
                   apiVersion: '1.0.0',
@@ -480,7 +486,7 @@ describe.each(databases.eachSupportedId())(
         });
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'delta',
             sourceKey: 'lols',
             removed: [],
@@ -554,10 +560,10 @@ describe.each(databases.eachSupportedId())(
         });
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'full',
             sourceKey: 'config-1',
-            items: [],
+            entities: [],
           });
         });
 
@@ -593,7 +599,7 @@ describe.each(databases.eachSupportedId())(
         });
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'delta',
             sourceKey: 'lols',
             added: [],
@@ -653,10 +659,10 @@ describe.each(databases.eachSupportedId())(
         });
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'full',
             sourceKey: 'lols',
-            items: [
+            entities: [
               {
                 entity: {
                   apiVersion: '1.0.0',
@@ -696,10 +702,10 @@ describe.each(databases.eachSupportedId())(
         const { knex, db } = await createDatabase();
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'full',
             sourceKey: 'lols',
-            items: [
+            entities: [
               {
                 entity: {
                   apiVersion: '1',
@@ -758,10 +764,10 @@ describe.each(databases.eachSupportedId())(
         ]);
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'full',
             sourceKey: 'lols',
-            items: [
+            entities: [
               {
                 entity: {
                   apiVersion: '1',
@@ -832,10 +838,10 @@ describe.each(databases.eachSupportedId())(
         });
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'full',
             sourceKey: 'lols',
-            items: [
+            entities: [
               {
                 entity: {
                   apiVersion: '1',
@@ -866,15 +872,74 @@ describe.each(databases.eachSupportedId())(
         );
       });
 
+      it.each(['full', 'delta'] as const)(
+        'normalizes %s emissions before comparing with stored state',
+        async type => {
+          const logger = mockServices.logger.mock();
+          const { knex, db } = await createDatabase(logger);
+          const item = (
+            name: string,
+            apiVersion: string,
+            locationKey?: string,
+          ) => ({
+            entity: { kind: 'Component', metadata: { name }, apiVersion },
+            locationKey,
+          });
+          const emit = (items: DeferredEntity[]) =>
+            db.transaction(tx =>
+              replace(
+                db,
+                tx,
+                type === 'full'
+                  ? { type, sourceKey: 'test', entities: items }
+                  : { type, sourceKey: 'test', added: items, removed: [] },
+              ),
+            );
+          const keyless = item('a', 'last', '');
+          await emit([item('a', 'first'), keyless]);
+          const initial = await knex('refresh_state').first();
+          expect(initial).toMatchObject({
+            location_key: '',
+            unprocessed_entity: JSON.stringify(keyless.entity),
+          });
+          await emit([keyless]);
+          expect(await knex('refresh_state').first()).toEqual(initial);
+          const winner = item('a', 'last', 'A');
+          await emit([item('a', 'original', 'B')]);
+          const items = [
+            item('a', 'keyless'),
+            item('A', 'first', 'A'),
+            item('a', 'ignored', 'B'),
+            winner,
+            item('a', 'ignored'),
+          ];
+          await emit(items);
+          const state = await knex('refresh_state').select();
+          expect(state).toMatchObject([
+            {
+              location_key: 'A',
+              unprocessed_entity: JSON.stringify(winner.entity),
+            },
+          ]);
+          expect(logger.warn).toHaveBeenCalledWith(
+            expect.stringMatching(
+              /component:default\/a.*test.*first location key A/,
+            ),
+          );
+          await emit(items);
+          expect(await knex('refresh_state').select()).toEqual(state);
+        },
+      );
+
       it('should keep the last copy of duplicate entities during a full update', async () => {
         const fakeLogger = mockServices.logger.mock();
         const { knex, db } = await createDatabase(fakeLogger);
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'full',
             sourceKey: 'lols',
-            items: [
+            entities: [
               {
                 entity: {
                   apiVersion: '1',
@@ -897,10 +962,8 @@ describe.each(databases.eachSupportedId())(
           });
         });
 
-        expect(fakeLogger.debug).toHaveBeenCalledWith(
-          expect.stringMatching(
-            /Fast insert path failed, falling back to slow path/,
-          ),
+        expect(fakeLogger.debug).not.toHaveBeenCalledWith(
+          expect.stringContaining('Fast insert path failed'),
         );
 
         const state = await knex<DbRefreshStateRow>('refresh_state').select();
@@ -941,10 +1004,10 @@ describe.each(databases.eachSupportedId())(
         });
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'full',
             sourceKey: 'a',
-            items: [],
+            entities: [],
           });
         });
 
@@ -1068,7 +1131,7 @@ describe.each(databases.eachSupportedId())(
         });
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'delta',
             sourceKey: 'my-provider',
             added: [
@@ -1131,6 +1194,58 @@ describe.each(databases.eachSupportedId())(
         ]);
       });
 
+      it('adds an unchanged child as a root when removing its parent in the same delta', async () => {
+        const { knex, db } = await createDatabase();
+        const item = (name: string) => ({
+          entity: { apiVersion: 'v1', kind: 'Location', metadata: { name } },
+          locationKey: 'key',
+        });
+        const parent = item('parent');
+        const child = item('child');
+        const other = item('other');
+        const parentRef = stringifyEntityRef(parent.entity);
+        const childRef = stringifyEntityRef(child.entity);
+        const otherRef = stringifyEntityRef(other.entity);
+        const emit = (
+          added: DeferredEntity[],
+          removed: { entityRef: string }[],
+        ) =>
+          db.transaction(tx =>
+            replace(db, tx, {
+              type: 'delta',
+              sourceKey: 'owner',
+              added,
+              removed,
+            }),
+          );
+
+        await emit([parent, child, other], []);
+        await knex('refresh_state_references')
+          .where('target_entity_ref', childRef)
+          .update({ source_key: null, source_entity_ref: parentRef });
+        const otherRow = () =>
+          knex('refresh_state').where('entity_ref', otherRef).first();
+        const before = await otherRow();
+
+        await emit([child, other], [{ entityRef: parentRef }]);
+
+        expect(
+          await knex('refresh_state_references')
+            .select('source_key', 'target_entity_ref')
+            .orderBy('target_entity_ref'),
+        ).toEqual([
+          { source_key: 'owner', target_entity_ref: childRef },
+          { source_key: 'owner', target_entity_ref: otherRef },
+        ]);
+        await expect(
+          knex('refresh_state').where('entity_ref', childRef).first(),
+        ).resolves.toMatchObject({
+          location_key: 'key',
+          unprocessed_entity: JSON.stringify(child.entity),
+        });
+        await expect(otherRow()).resolves.toEqual(before);
+      });
+
       async function setupKeyedEntity() {
         const { knex, db } = await createDatabase();
         const entity = {
@@ -1141,7 +1256,7 @@ describe.each(databases.eachSupportedId())(
         const original = { entity, locationKey: 'old' };
         const emit = (added: DeferredEntity[]) =>
           db.transaction(tx =>
-            db.replaceUnprocessedEntities(tx, {
+            replace(db, tx, {
               type: 'delta',
               sourceKey: 'owner',
               added,
@@ -1183,7 +1298,7 @@ describe.each(databases.eachSupportedId())(
         );
       });
 
-      it('keeps both references when an unchanged copy follows a rejected move', async () => {
+      it('does not rescue a rejected move with a discarded copy', async () => {
         const { knex, entity, original, emit } = await setupKeyedEntity();
         await insertRefRow(knex, {
           source_key: 'other',
@@ -1194,7 +1309,7 @@ describe.each(databases.eachSupportedId())(
           await knex('refresh_state_references')
             .orderBy('source_key')
             .pluck('source_key'),
-        ).toEqual(['other', 'owner']);
+        ).toEqual(['other']);
         expect(await knex('refresh_state').pluck('location_key')).toEqual([
           'old',
         ]);
@@ -1264,7 +1379,7 @@ describe.each(databases.eachSupportedId())(
           removed: { entityRef: string }[],
         ) =>
           db.transaction(tx =>
-            db.replaceUnprocessedEntities(tx, {
+            replace(db, tx, {
               type: 'delta',
               sourceKey: 'owner',
               added,
@@ -1317,7 +1432,7 @@ describe.each(databases.eachSupportedId())(
         };
         const emit = (sourceKey: string, locationKey?: string) =>
           db.transaction(tx =>
-            db.replaceUnprocessedEntities(tx, {
+            replace(db, tx, {
               type: 'delta',
               sourceKey,
               added: [{ entity, locationKey }],
@@ -1334,7 +1449,7 @@ describe.each(databases.eachSupportedId())(
         await emit('other', 'new');
         expect(await state()).toEqual(original);
         await db.transaction(tx =>
-          db.replaceUnprocessedEntities(tx, {
+          replace(db, tx, {
             type: 'delta',
             sourceKey: 'owner',
             removed: [],
@@ -1346,7 +1461,7 @@ describe.each(databases.eachSupportedId())(
         );
         expect(await state()).toEqual({ ...original, location_key: 'new' });
         await db.transaction(tx =>
-          db.replaceUnprocessedEntities(tx, {
+          replace(db, tx, {
             type: 'delta',
             sourceKey: 'owner',
             removed: [],
@@ -1359,18 +1474,8 @@ describe.each(databases.eachSupportedId())(
             ],
           }),
         );
-        expect(await state()).toEqual({ ...original, location_key: null });
-        expect((await knex('refresh_state').first()).unprocessed_entity).toBe(
-          JSON.stringify(entity),
-        );
-        await db.transaction(tx =>
-          db.replaceUnprocessedEntities(tx, {
-            type: 'delta',
-            sourceKey: 'owner',
-            removed: [],
-            added: [{ entity }, { entity, locationKey: 'ignored-after-no-op' }],
-          }),
-        );
+        expect(await state()).toEqual({ ...original, location_key: 'newer' });
+        await emit('owner');
         expect(await state()).toEqual({ ...original, location_key: null });
         await emit('other', 'claimed');
         expect(await state()).toEqual({
@@ -1383,8 +1488,12 @@ describe.each(databases.eachSupportedId())(
       if (databaseId.startsWith('POSTGRES')) {
         it('moves an entity after a concurrent same-key update reinserts the same owner', async () => {
           const { knex, db } = await createDatabase();
-          const emit = (tx: Knex, locationKey: string, title: string) =>
-            db.replaceUnprocessedEntities(tx, {
+          const emit = (
+            tx: Knex.Transaction,
+            locationKey: string,
+            title: string,
+          ) =>
+            replace(db, tx, {
               type: 'delta',
               sourceKey: 'owner',
               removed: [],
@@ -1458,7 +1567,7 @@ describe.each(databases.eachSupportedId())(
               await (tx as Knex.Transaction).raw(
                 "SET LOCAL lock_timeout = '200ms'",
               );
-              await db.replaceUnprocessedEntities(tx, {
+              await replace(db, tx, {
                 type: 'delta',
                 sourceKey: 'owner',
                 removed: [],
@@ -1489,7 +1598,7 @@ describe.each(databases.eachSupportedId())(
         const { knex, db } = await createDatabase();
         const emit = (target: string) =>
           db.transaction(tx =>
-            db.replaceUnprocessedEntities(tx, {
+            replace(db, tx, {
               type: 'delta',
               sourceKey: 'owner',
               removed: [],
@@ -1562,12 +1671,12 @@ describe.each(databases.eachSupportedId())(
         }));
 
         await db.transaction(async tx => {
-          await db.replaceUnprocessedEntities(tx, {
+          await replace(db, tx, {
             type: 'delta',
             sourceKey: 'my-provider',
             added: [
               ...entities,
-              // This duplicate lands in a separate insert batch.
+              // Resolve duplicates even when they are many batches apart.
               {
                 entity: { ...entities[0].entity, apiVersion: '2' },
                 locationKey: 'duplicate',
@@ -1584,8 +1693,14 @@ describe.each(databases.eachSupportedId())(
         expect(state).toHaveLength(count);
         expect(state[0]).toEqual({
           entity_ref: stringifyEntityRef(entities[0].entity),
-          unprocessed_entity: JSON.stringify(entities[0].entity),
-          unprocessed_hash: generateStableHash(entities[0].entity),
+          unprocessed_entity: JSON.stringify({
+            ...entities[0].entity,
+            apiVersion: '2',
+          }),
+          unprocessed_hash: generateStableHash({
+            ...entities[0].entity,
+            apiVersion: '2',
+          }),
         });
       });
     });

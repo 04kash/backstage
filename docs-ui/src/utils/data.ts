@@ -1,7 +1,10 @@
 interface Page {
   title: string;
   slug: string;
-  packageName?: '@backstage/ui' | '@backstage/ui-devx';
+  packageName?:
+    | '@backstage/ui'
+    | '@backstage/ui-devx'
+    | '@backstage/ui-log-viewer';
   status?: 'alpha' | 'beta' | 'stable' | 'deprecated' | 'inProgress' | 'new';
 }
 
@@ -102,8 +105,20 @@ export const components: Page[] = [
     slug: 'list',
   },
   {
+    title: 'LogViewer',
+    slug: 'log-viewer',
+    packageName: '@backstage/ui-log-viewer',
+    status: 'new',
+  },
+  {
     title: 'Menu',
     slug: 'menu',
+  },
+  {
+    title: 'MetadataView',
+    slug: 'metadata-view',
+    packageName: '@backstage/ui-devx',
+    status: 'new',
   },
   {
     title: 'NumberField',
